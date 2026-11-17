@@ -91,6 +91,8 @@ void Flu_Close( const int lv, const int SaveSg_Flu, const int SaveSg_Mag,
                 const real h_Mag_Array_F_In[][NCOMP_MAG][ FLU_NXT_P1*SQR(FLU_NXT) ],
                 const double dt )
 {
+   const FieldIdx_t Idx_Cutout = GetFieldIndex( "Cutout", CHECK_OFF );
+
 
 // try to correct the unphysical results in h_Flu_Array_F_Out (e.g., negative density)
 // --> must be done BEFORE invoking both StoreFlux() and CorrectFlux() since CorrectUnphysical() might modify the flux array
@@ -157,7 +159,10 @@ void Flu_Close( const int lv, const int SaveSg_Flu, const int SaveSg_Mag,
 
             KJI = IDX321( I, J, K, PS2, PS2 );
 
-            amr->patch[SaveSg_Flu][lv][PID]->fluid[v][k][j][i] = h_Flu_Array_F_Out[TID][v][KJI];
+//          Keep the stationary cell field when switching fluid buffers.
+            amr->patch[SaveSg_Flu][lv][PID]->fluid[v][k][j][i] = ( v == Idx_Cutout )
+               ? amr->patch[amr->FluSg[lv]][lv][PID]->fluid[v][k][j][i]
+               : h_Flu_Array_F_Out[TID][v][KJI];
 
          }}}}
 #        if ( MODEL == ELBDM  &&  ELBDM_SCHEME == ELBDM_HYBRID  &&  !defined(GAMER_DEBUG) )

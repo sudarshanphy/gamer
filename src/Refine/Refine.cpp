@@ -23,6 +23,8 @@ void ELBDM_GetPhase_DebugOnly( real *CData, const int CSize );
 //-------------------------------------------------------------------------------------------------------
 void Refine( const int lv, const UseLBFunc_t UseLBFunc )
 {
+   const FieldIdx_t Idx_Cutout = GetFieldIndex( "Cutout", CHECK_OFF );
+
 
 // invoke the load-balance refine function
 #  ifdef LOAD_BALANCE
@@ -987,7 +989,9 @@ void Refine( const int lv, const UseLBFunc_t UseLBFunc )
             for (int j=0; j<PS1; j++)  {  j_in = j + offset_in[1];
             for (int i=0; i<PS1; i++)  {  i_in = i + offset_in[0];
 
-               amr->patch[FFluSg][lv+1][SonPID]->fluid[v][k][j][i] = Flu_FData[v][k_in][j_in][i_in];
+               amr->patch[FFluSg][lv+1][SonPID]->fluid[v][k][j][i] = ( v == Idx_Cutout )
+                  ? Flu_CData[v][CStart_Flu[2]+k_in/2][CStart_Flu[1]+j_in/2][CStart_Flu[0]+i_in/2]
+                  : Flu_FData[v][k_in][j_in][i_in];
 
             }}}}
 

@@ -16,6 +16,7 @@
 # executable
 #######################################################################################################
 EXECUTABLE := gamer
+.DEFAULT_GOAL := $(EXECUTABLE)
 
 
 
@@ -130,14 +131,14 @@ CPU_FILE    += CPU_FluidSolver_RTVD.cpp  CPU_FluidSolver_MHM.cpp  CPU_FluidSolve
                CPU_Shared_FullStepUpdate.cpp  CPU_Shared_RiemannSolver_Exact.cpp  CPU_Shared_RiemannSolver_Roe.cpp \
                CPU_Shared_RiemannSolver_HLLE.cpp  CPU_Shared_RiemannSolver_HLLC.cpp  CPU_Shared_DualEnergy.cpp \
                CPU_dtSolver_HydroCFL.cpp  CPU_EoS_Gamma.cpp  CPU_EoS_User_Template.cpp  CPU_EoS_Isothermal.cpp \
-               CPU_EoS_GammaCR.cpp  CPU_EoS_TaubMathews.cpp
+               CPU_EoS_Helmholtz.cpp  CPU_EoS_GammaCR.cpp  CPU_EoS_TaubMathews.cpp
 
 CPU_FILE    += Hydro_Init_ByFunction_AssignData.cpp  Hydro_Aux_Check_Negative.cpp \
                Hydro_BoundaryCondition_Reflecting.cpp  Hydro_BoundaryCondition_Outflow.cpp \
                Hydro_BoundaryCondition_Diode.cpp  Hydro_RestoreEint.cpp  EoS_Init.cpp  EoS_End.cpp
 
 vpath %.cu     Model_Hydro/GPU_Hydro  EoS  EoS/Gamma  EoS/User_Template  EoS/Isothermal  EoS/GammaCR  EoS/TaubMathews
-vpath %.cpp    Model_Hydro/CPU_Hydro  Model_Hydro  EoS  EoS/Gamma  EoS/User_Template  EoS/Isothermal  EoS/GammaCR  EoS/TaubMathews
+vpath %.cpp    Model_Hydro/CPU_Hydro  Model_Hydro  EoS  EoS/Gamma  EoS/User_Template  EoS/Isothermal  EoS/GammaCR  EoS/TaubMathews EoS/Helmholtz
 
 ifeq "$(filter -DGRAVITY, $(SIMU_OPTION))" "-DGRAVITY"
 GPU_FILE    += CUPOT_HydroGravitySolver.cu  CUPOT_dtSolver_HydroGravity.cu
@@ -619,7 +620,17 @@ $(OBJ_PATH)/$(PREFIX_CPU)%.o : %.cpp
 
 # linking
 # -------------------------------------------------------------------------------
-$(EXECUTABLE) : $(OBJ_CPU) $(OBJ_GPU)
+# Compile the FLASH Helmholtz kernel for the user EOS.
+ifeq "$(filter -DEOS=EOS_USER, $(SIMU_OPTION))" "-DEOS=EOS_USER"
+HELM_FC ?= gfortran
+HELM_OBJ := $(OBJ_PATH)/Helmholtz_Kernel.o
+LIB += -lgfortran
+$(HELM_OBJ): EoS/Helmholtz/eos_helmConstData.F90 EoS/Helmholtz/eos_helm.F90 EoS/Helmholtz/Helmholtz_Bridge.F90
+	cd $(OBJ_PATH) && $(HELM_FC) -cpp -O2 -frecursive -fdefault-real-8 -ffree-line-length-none -c $(addprefix ../,$^)
+	$(CXX) -r -o $@ $(OBJ_PATH)/eos_helmConstData.o $(OBJ_PATH)/eos_helm.o $(OBJ_PATH)/Helmholtz_Bridge.o
+endif
+
+$(EXECUTABLE) : $(OBJ_CPU) $(OBJ_GPU) $(HELM_OBJ)
 # GPU linker
 ifeq "$(filter -DGPU, $(SIMU_OPTION))" "-DGPU"
 	@echo "Linking GPU codes"
