@@ -35,18 +35,26 @@ static bool Helm_Evaluate( const double Dens, const double Temp, const real Pass
 // Safeguarded Newton iteration in log(T), bracketed over the actual table domain.
 // Target is CGS pressure (Var=0) or CGS specific internal energy (Var=1).
 static double Helm_Invert( double Dens, double Target, int Var, const real Passive[],
-                           const double A[], const int I[], const real *const Table[], double Out[] )
+                           const double A[], const int I[], const real *const Table[], double Out[],
+                           const double TempGuess = NAN )
 {
    double Lo=log(10.), Hi=log(1.e11), L[6], H[6];
    if ( !std::isfinite(Target) || !Helm_Evaluate(Dens,10.,Passive,A,I,Table,L) ||
         !Helm_Evaluate(Dens,1.e11,Passive,A,I,Table,H) || Target<L[Var] || Target>H[Var] ) return NAN;
    if(Target==L[Var]) { for(int v=0;v<6;v++) Out[v]=L[v]; return 10.; }
    if(Target==H[Var]) { for(int v=0;v<6;v++) Out[v]=H[v]; return 1.e11; }
-   double X=0.5*(Lo+Hi);
+   // The imported temperature is a starting guess, not an imposed solution.
+   // Invalid guesses retain the previous geometric-midpoint initialization.
+   const bool UseGuess = std::isfinite(TempGuess) && TempGuess>=10. && TempGuess<=1.e11;
+   double X=UseGuess ? log(TempGuess) : 0.5*(Lo+Hi);
    for (int i=0; i<100; ++i)
    {
       const double T=fmin(1.e11,fmax(10.,exp(X)));
-      if (!Helm_Evaluate(Dens,T,Passive,A,I,Table,Out)) return NAN;
+      if (!Helm_Evaluate(Dens,T,Passive,A,I,Table,Out))
+      {
+         if ( i==0 && UseGuess ) { X=0.5*(Lo+Hi); continue; }
+         return NAN;
+      }
       const double F=Out[Var]-Target;
       if (fabs(F)<=1.e-10*fmax(fabs(Target),1.)) return T;
       if (F>0.) Hi=X; else Lo=X;
@@ -65,6 +73,18 @@ static real EoS_DensPres2Eint_Helmholtz(HELM_ARGS)
 {
    double O[6]; return std::isfinite(Helm_Invert(Dens,Input*A[1],0,Passive,A,I,Table,O)) ? Dens*A[0]*O[1]/A[1] : NAN;
 }
+// Explicit initialization helper: all guess state is local to this call, so
+// simultaneous cells/threads cannot overwrite one another's temperature guess.
+// Dens and Pres are in GAMER units; TempGuess is in kelvin.
+real Helmholtz_DensPres2EintWithGuess( const real Dens, const real Pres,
+                                     const real Passive[], const double TempGuess )
+{
+   double Out[6];
+   const double Temp = Helm_Invert(Dens,Pres*EoS_AuxArray_Flt[1],0,Passive,
+                                  EoS_AuxArray_Flt,EoS_AuxArray_Int,h_EoS_Table,Out,TempGuess);
+   return std::isfinite(Temp) ? Dens*EoS_AuxArray_Flt[0]*Out[1]/EoS_AuxArray_Flt[1] : NAN;
+}
+
 static real EoS_DensPres2CSqr_Helmholtz(HELM_ARGS)
 {
    double O[6]; return std::isfinite(Helm_Invert(Dens,Input*A[1],0,Passive,A,I,Table,O)) ? O[3]*O[0]/(Dens*A[1]) : NAN;

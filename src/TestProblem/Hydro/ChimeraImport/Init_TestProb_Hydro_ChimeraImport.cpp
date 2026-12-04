@@ -1,11 +1,10 @@
-// GAMER placement: src/TestProblem/Hydro/ChimeraImport/Init_TestProb_Hydro_ChimeraImport.cpp
-
 #include "GAMER.h"
 #include "TestProb.h"
 
 #if ( MODEL == HYDRO && defined SUPPORT_HDF5 )
 #include "Chimera_State.h"
 #include <cmath>
+#include <chrono>
 #include <string>
 #include <vector>
 
@@ -23,15 +22,21 @@ static char Chimera_File[MAX_STRING];                         // prepared HDF5 f
 static char Chimera_BaseName[MAX_STRING];                     // native basename, or "none"
 static char Chimera_Progenitor[MAX_STRING];                   // radial progenitor file
 static char Chimera_Species[MAX_STRING];                      // selected isotope labels
-static double Chimera_JoinStart;                              // inner joining radius [cm]
-static double Chimera_JoinEnd;                                // outer joining radius [cm]
+static double Chimera_JoinStart = -1.0;                              // calculated inner joining radius [cm]
+static double Chimera_JoinEnd = -1.0;                                // calculated outer joining radius [cm]
 static double Chimera_CoreRadius;                             // uniform core radius [cm]
 static double Chimera_CoreDensity;                            // uniform core density [g/cm^3]
 static double Chimera_CorePressure;                           // uniform core pressure [dyn/cm^2]
 static size_t Chimera_ArgonSlot;
 static FieldIdx_t Idx_Cutout = Idx_Undefined;
 static int Chimera_EnergyMode;                                // 1: pressure, 2: imported energy, 3: temperature
-static int Chimera_CacheTiles;                                // maximum cached source tiles per rank
+static bool Chimera_UseTempGuess;                             // seed non-core Helmholtz initialization from mapped T
+static bool Chimera_Profile;                                 // optional per-level sample/EOS thread timings
+struct ChimeraTiming_t { size_t Samples = 0; double Mapping = 0., EOSSeconds = 0.; };
+static std::vector<ChimeraTiming_t> Chimera_Timing;
+static int Chimera_TimingThreads = 1;
+static size_t Chimera_ReadsAtMappingStart = 0;
+static std::chrono::steady_clock::time_point Chimera_MappingStart;
 static int Chimera_FilesPerGrid;                              // numbered files in each native patch
 static bool Chimera_ExtendInner;                              // extend the first native cell inward
 static bool Chimera_WindExterior;                             // allow the supplied r^-2 exterior
@@ -43,6 +48,10 @@ void EoS_Init_Helmholtz();
 void EoS_End_Helmholtz();
 #endif
 
+#if ( EOS == EOS_USER || ( defined EOS_HELMHOLTZ && EOS == EOS_HELMHOLTZ ) )
+real Helmholtz_DensPres2EintWithGuess( real Dens, real Pres, const real Passive[], double TempGuess );
+#endif
+
 // source metadata owned by Read_Chimera.cpp
 extern double Chimera_SourceTime, Chimera_BounceTime; // seconds
 extern std::vector<std::string> Chimera_SpeciesNames;
@@ -50,13 +59,12 @@ extern std::vector<double> Chimera_RadiusEdge, Chimera_ProgenitorRadiusEdge;
 
 // problem-specific function prototypes
 void Chimera_LoadProgenitor( const char *FileName, const char *SelectedSpecies );
-void Chimera_LoadPrepared( const char *FileNameIn, const size_t CacheTiles );
+void Chimera_LoadPrepared( const char *FileNameIn );
 void Chimera_LoadNative( const char *BaseNameIn, const char *ProgenitorFileIn, const size_t FilesPerGrid,
-                         const size_t CacheTiles, const char *SelectedSpeciesIn );
+                         const char *SelectedSpeciesIn );
 void Chimera_FreeSource();
 std::vector<double> Chimera_Sample( double x, double y, double z, double JoinStart_cm, double JoinEnd_cm, bool ExtendInner,
                                     bool WindExterior );
-void Chimera_ClearCache();
 
 //-------------------------------------------------------------------------------------------------------
 // Function    :  Validate
@@ -116,15 +124,21 @@ static void LoadInputTestProb( const LoadParaMode_t load_mode, ReadPara_t *ReadP
    LOAD_PARA( load_mode, "Chimera_Progenitor",   Chimera_Progenitor,   "none", Useless_str, Useless_str );
    LOAD_PARA( load_mode, "Chimera_Species",      Chimera_Species,      "all",  Useless_str, Useless_str );
    LOAD_PARA( load_mode, "Chimera_FilesPerGrid", &Chimera_FilesPerGrid, 18,     1,           NoMax_int );
-   LOAD_PARA( load_mode, "Chimera_JoinStart",    &Chimera_JoinStart,    -1.0,   NoMin_double, NoMax_double );
-   LOAD_PARA( load_mode, "Chimera_JoinEnd",      &Chimera_JoinEnd,      -1.0,   NoMin_double, NoMax_double );
    LOAD_PARA( load_mode, "Chimera_CoreRadius",   &Chimera_CoreRadius,   0.0,    0.0,         NoMax_double );
    LOAD_PARA( load_mode, "Chimera_CoreDensity",  &Chimera_CoreDensity,  1.0e8,  0.0,         NoMax_double );
    LOAD_PARA( load_mode, "Chimera_CorePressure", &Chimera_CorePressure, 1.0e26, 0.0,         NoMax_double );
    LOAD_PARA( load_mode, "Chimera_EnergyMode",   &Chimera_EnergyMode,   1,      1,           3 );
-   LOAD_PARA( load_mode, "Chimera_CacheTiles",   &Chimera_CacheTiles,   16,     1,           1024 );
+   LOAD_PARA( load_mode, "Chimera_UseTempGuess", &Chimera_UseTempGuess, true,   Useless_bool, Useless_bool );
+   LOAD_PARA( load_mode, "Chimera_Profile",      &Chimera_Profile,      false,  Useless_bool, Useless_bool );
    LOAD_PARA( load_mode, "Chimera_ExtendInner",  &Chimera_ExtendInner,  false,  Useless_bool, Useless_bool );
    LOAD_PARA( load_mode, "Chimera_WindExterior", &Chimera_WindExterior, false,  Useless_bool, Useless_bool );
+   // Derived radii are output metadata, not runtime input parameters.
+   if ( load_mode == LOAD_HDF5_OUTPUT )
+   {
+      LOAD_PARA( load_mode, "Chimera_JoinStart", &Chimera_JoinStart, -1.0, NoMin_double, NoMax_double );
+      LOAD_PARA( load_mode, "Chimera_JoinEnd",   &Chimera_JoinEnd,   -1.0, NoMin_double, NoMax_double );
+   }
+
 }
 
 
@@ -159,11 +173,16 @@ static void SetParameter()
 
    if ( UseNative )
       Chimera_LoadNative( Chimera_BaseName, Chimera_Progenitor,
-                          Chimera_FilesPerGrid, Chimera_CacheTiles, Chimera_Species );
+                          Chimera_FilesPerGrid, Chimera_Species );
    else if ( UsePrepared )
-      Chimera_LoadPrepared( Chimera_File, Chimera_CacheTiles );
+      Chimera_LoadPrepared( Chimera_File );
    else
       Chimera_LoadProgenitor( Chimera_Progenitor, Chimera_Species );
+
+   // Native CHIMERA always follows the supplied Flash-X D9.6 3D prescription.
+   Chimera_JoinStart = Chimera_JoinEnd = -1.0;
+   if ( UseNative )
+      Chimera_ConfigureFlashXMapping(Chimera_JoinStart,Chimera_JoinEnd);
 
    if ( !std::isfinite(Chimera_CoreRadius) || Chimera_CoreRadius < 0.0 )
       Aux_Error( ERROR_INFO, "Chimera_CoreRadius must be finite and nonnegative !!\n" );
@@ -202,12 +221,37 @@ static void SetParameter()
          Aux_Error( ERROR_INFO, "Invalid CHIMERA/progenitor join radii (cgs) !!\n" );
    }
 
-   // The per-rank HDF5 cache is mutable. Evolution may still use OpenMP.
-   if ( OPT__INIT_GRID_WITH_OMP )
+   if ( OPT__INIT == INIT_BY_FUNCTION )
    {
-      OPT__INIT_GRID_WITH_OMP = false;
-      PRINT_RESET_PARA( OPT__INIT_GRID_WITH_OMP, FORMAT_BOOL, "" );
+      const size_t Bytes = Chimera_SourceSizeBytes();
+      if ( MPI_Rank == 0 )
+         Aux_Message(stdout,"   CHIMERA resident source: %.6f GiB per MPI rank (plus temporary slabs)\n",
+                     double(Bytes)/(1024.*1024.*1024.));
+      const auto Start = std::chrono::steady_clock::now();
+      Chimera_PreloadSource(0.0);
+      const double Seconds = std::chrono::duration<double>(std::chrono::steady_clock::now()-Start).count();
+      Aux_Message(stdout,"   CHIMERA rank %d preload: %.3f s, %zu source slabs\n",
+                  MPI_Rank,Seconds,Chimera_GetSourceReadCount());
    }
+
+   if ( OPT__INIT == INIT_BY_FUNCTION ) Chimera_PrepareFlashXBridge();
+
+   if ( MPI_Rank == 0 )
+      Aux_Message(stdout,"   CHIMERA mapped-temperature initial guess outside core: %s\n",
+                  Chimera_UseTempGuess ? "enabled for Helmholtz" : "disabled");
+
+   if ( OPT__INIT == INIT_BY_FUNCTION && !Chimera_SourceIsResident() )
+      Aux_Error( ERROR_INFO, "CHIMERA source must be resident before initialization !!\n" );
+
+#  ifdef OPENMP
+   Chimera_TimingThreads = OMP_NTHREAD;
+#  endif
+   if ( Chimera_Profile ) Chimera_Timing.resize(NLEVEL*Chimera_TimingThreads);
+   Chimera_ReadsAtMappingStart = Chimera_GetSourceReadCount();
+   Chimera_MappingStart = std::chrono::steady_clock::now();
+   if ( MPI_Rank == 0 )
+      Aux_Message(stdout,"   CHIMERA source mode: resident/read-only; initialization OpenMP: %s\n",
+                  OPT__INIT_GRID_WITH_OMP ? "enabled (if compiled)" : "disabled");
 
    if ( MPI_Rank == 0 )
    {
@@ -326,16 +370,39 @@ static void SetGridIC( real fluid[], const double x, const double y, const doubl
                        double AuxArray[] )
 {
 
-   const double Pos[3] = { x, y, z };
-   const double PatchWidth = PS1*amr->dh[lv];
-   double PatchCenterR2 = 0.0;
-   for ( int d=0; d<3; d++ )
-   {
-      const double PatchCenter = ( std::floor(Pos[d]/PatchWidth) + 0.5 )*PatchWidth;
-      const double Offset = (PatchCenter-amr->BoxCenter[d])*UNIT_L;
-      PatchCenterR2 += Offset*Offset;
-   }
-   const bool InCore = Chimera_CoreRadius > 0.0 && PatchCenterR2 <= Chimera_CoreRadius*Chimera_CoreRadius;
+   std::chrono::steady_clock::time_point SampleStart;
+   if ( Chimera_Profile ) SampleStart = std::chrono::steady_clock::now();
+
+  // Cell and patch widths in code units
+  const double CellWidth  = amr->dh[lv];
+  const double PatchWidth = PS1*CellWidth;
+  
+  // Center of the patch containing (x, y, z), in code units
+  const double PatchCenterX = ( std::floor(x/PatchWidth) + 0.5 )*PatchWidth;
+  const double PatchCenterY = ( std::floor(y/PatchWidth) + 0.5 )*PatchWidth;
+  const double PatchCenterZ = ( std::floor(z/PatchWidth) + 0.5 )*PatchWidth;
+  
+  // Distance components from the box center, in cm
+  const double DistanceX = (PatchCenterX - amr->BoxCenter[0])*UNIT_L;
+  const double DistanceY = (PatchCenterY - amr->BoxCenter[1])*UNIT_L;
+  const double DistanceZ = (PatchCenterZ - amr->BoxCenter[2])*UNIT_L;
+  
+  // Squared distance from the box center, in cm²
+  const double PatchRadiusSquared =
+     DistanceX*DistanceX + DistanceY*DistanceY + DistanceZ*DistanceZ;
+  
+  // Is this patch's center inside the core?
+  const bool InCore = Chimera_CoreRadius > 0.0 &&
+           PatchRadiusSquared <= Chimera_CoreRadius*Chimera_CoreRadius;
+
+  //const double dx = (x-amr->BoxCenter[0])*UNIT_L;
+  //const double dy = (y-amr->BoxCenter[1])*UNIT_L;
+  //const double dz = (z-amr->BoxCenter[2])*UNIT_L;
+  //
+  //const double Radius2 = dx*dx + dy*dy + dz*dz;
+  //const bool InCore = Chimera_CoreRadius > 0.0 &&
+  //                    Radius2 <= Chimera_CoreRadius*Chimera_CoreRadius;
+
 
    std::vector<double> State;
    if ( InCore )
@@ -370,10 +437,21 @@ static void SetGridIC( real fluid[], const double x, const double y, const doubl
 #     endif
 
 
+   std::chrono::steady_clock::time_point EOSStart;
+   if ( Chimera_Profile ) EOSStart = std::chrono::steady_clock::now();
+
    real Eint = 0.0; // internal energy density in code units
    if ( InCore || Chimera_EnergyMode == CHIM_ENERGY_PRES )
-      Eint = EoS_DensPres2Eint_CPUPtr( Dens, State[CHIM_PRES]/UNIT_P, fluid+NCOMP_FLUID,
-                                      EoS_AuxArray_Flt, EoS_AuxArray_Int, h_EoS_Table );
+   {
+#     if ( EOS == EOS_USER || ( defined EOS_HELMHOLTZ && EOS == EOS_HELMHOLTZ ) )
+      if ( !InCore && Chimera_UseTempGuess )
+         Eint = Helmholtz_DensPres2EintWithGuess(Dens,State[CHIM_PRES]/UNIT_P,
+                                                fluid+NCOMP_FLUID,State[CHIM_TEMP]);
+      else
+#     endif
+         Eint = EoS_DensPres2Eint_CPUPtr( Dens, State[CHIM_PRES]/UNIT_P, fluid+NCOMP_FLUID,
+                                         EoS_AuxArray_Flt, EoS_AuxArray_Int, h_EoS_Table );
+   }
    else if ( Chimera_EnergyMode == CHIM_ENERGY_IMPORT )
       Eint = State[CHIM_DENS]*State[CHIM_EINT_SPEC]/UNIT_P; // rho_cgs * specific energy
    else
@@ -381,8 +459,11 @@ static void SetGridIC( real fluid[], const double x, const double y, const doubl
 #        if ( EOS == EOS_USER || ( defined EOS_HELMHOLTZ && EOS == EOS_HELMHOLTZ ) )
       const real Pres = EoS_DensTemp2Pres_CPUPtr(Dens, State[CHIM_TEMP], fluid+NCOMP_FLUID,
                                                  EoS_AuxArray_Flt,EoS_AuxArray_Int,h_EoS_Table);
-      Eint = EoS_DensPres2Eint_CPUPtr(Dens,Pres,fluid+NCOMP_FLUID,
-                                     EoS_AuxArray_Flt,EoS_AuxArray_Int,h_EoS_Table);
+      if ( Chimera_UseTempGuess )
+         Eint = Helmholtz_DensPres2EintWithGuess(Dens,Pres,fluid+NCOMP_FLUID,State[CHIM_TEMP]);
+      else
+         Eint = EoS_DensPres2Eint_CPUPtr(Dens,Pres,fluid+NCOMP_FLUID,
+                                        EoS_AuxArray_Flt,EoS_AuxArray_Int,h_EoS_Table);
 #        else
       Aux_Error( ERROR_INFO, "Temperature import requires Helmholtz !!\n" );
 #        endif
@@ -392,18 +473,50 @@ static void SetGridIC( real fluid[], const double x, const double y, const doubl
       Aux_Error( ERROR_INFO, "Invalid imported internal energy at (%g,%g,%g): %g !!\n", x, y, z, (double)Eint );
 
    fluid[ENGY] = Hydro_ConEint2Etot( Dens, fluid[MOMX], fluid[MOMY], fluid[MOMZ], Eint, 0.0 );
+   if ( Chimera_Profile )
+   {
+      int TID = 0;
+#     ifdef OPENMP
+      TID = omp_get_thread_num();
+#     endif
+      auto &Timing = Chimera_Timing[lv*Chimera_TimingThreads+TID];
+      ++Timing.Samples;
+      Timing.Mapping += std::chrono::duration<double>(EOSStart-SampleStart).count();
+      Timing.EOSSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now()-EOSStart).count();
+   }
 }
 
 
 //-------------------------------------------------------------------------------------------------------
 // Function    :  Init_User_AfterPoisson
-// Description :  Release source tiles after initial conditions and the initial Poisson solve
+// Description :  Release resident/tiled source storage after initial conditions and the initial Poisson solve
 // Parameter   :  None
 // Return      :  None
 //-------------------------------------------------------------------------------------------------------
 static void Init_User_AfterPoisson()
 {
-   Chimera_ClearCache();
+   if ( OPT__INIT == INIT_BY_FUNCTION )
+   {
+      const double Seconds = std::chrono::duration<double>(std::chrono::steady_clock::now()-Chimera_MappingStart).count();
+      Aux_Message(stdout,"   CHIMERA rank %d remaining initialization: %.3f s (includes EOS setup, grid and gravity; excludes preload and output)\n",MPI_Rank,Seconds);
+      Aux_Message(stdout,"   CHIMERA rank %d source reads during mapping: %zu\n",MPI_Rank,
+                  Chimera_GetSourceReadCount()-Chimera_ReadsAtMappingStart);
+      if ( Chimera_Profile )
+      for ( int lv=0; lv<NLEVEL; ++lv )
+      {
+         ChimeraTiming_t Total;
+         for ( int t=0; t<Chimera_TimingThreads; ++t )
+         {
+            const auto &Timing = Chimera_Timing[lv*Chimera_TimingThreads+t];
+            Total.Samples += Timing.Samples; Total.Mapping += Timing.Mapping; Total.EOSSeconds += Timing.EOSSeconds;
+         }
+         if ( Total.Samples )
+            Aux_Message(stdout,"   CHIMERA rank %d level %d: %zu samples; mapping %.3f, EOS %.3f summed thread-seconds\n",
+                        MPI_Rank,lv,Total.Samples,Total.Mapping,Total.EOSSeconds);
+      }
+   }
+   Chimera_FreeMappingData();
+   std::vector<ChimeraTiming_t>().swap(Chimera_Timing);
 }
 
 

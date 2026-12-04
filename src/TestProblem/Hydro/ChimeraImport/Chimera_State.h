@@ -1,5 +1,3 @@
-// GAMER placement: src/TestProblem/Hydro/ChimeraImport/Chimera_State.h
-
 #ifndef CHIMERA_STATE_H
 #define CHIMERA_STATE_H
 
@@ -19,5 +17,17 @@ enum
 #endif
    CHIM_SPECIES_BEGIN
 };
+
+// Source storage is populated serially, then read without mutation by mapping threads.
+#include <cstddef>
+size_t Chimera_SourceSizeBytes();
+size_t Chimera_PreloadSource( double MaxGiB );
+bool Chimera_SourceIsResident();
+void Chimera_FreeMappingData();
+size_t Chimera_GetSourceReadCount();
+// D9.6 3D Flash-X source cutoff and field-specific bridge. Configure before preload;
+// prepare the immutable reference state after preload and before mapping threads.
+void Chimera_ConfigureFlashXMapping( double &JoinStart_cm, double &JoinEnd_cm );
+void Chimera_PrepareFlashXBridge();
 
 #endif // CHIMERA_STATE_H

@@ -1,5 +1,3 @@
-// GAMER placement: src/TestProblem/Hydro/ChimeraImport/Convert_Chimera.cpp
-
 #ifndef CHIMERA_IMPORT_STANDALONE
 #include "GAMER.h"
 #endif

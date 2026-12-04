@@ -1,5 +1,3 @@
-// GAMER placement: src/TestProblem/Hydro/ChimeraImport/Map_Chimera.cpp
-
 #ifndef CHIMERA_IMPORT_STANDALONE
 #include "GAMER.h"
 #endif
@@ -9,26 +7,24 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <list>
+#include <limits>
+#include <new>
 #include <string>
 #include <vector>
 
-// problem-specific interpolation cache
-// =======================================================================================
+// Immutable reduced source storage, populated once before threaded mapping.
 struct ChimeraBracket_t { size_t Idx; double Weight; };
-struct ChimeraTile_t
-{
-   std::array<size_t,4> Key;
-   size_t NR, NTheta, NPhi;
-   std::vector<double> Data;
-};
-static std::list<ChimeraTile_t> Chimera_Cache;
-static size_t Chimera_CacheLimit;
-static const size_t Chimera_TILE_R = 16, Chimera_TILE_THETA = 8, Chimera_TILE_PHI = 4;
+static std::vector<double> Chimera_ResidentState;
+static bool Chimera_ResidentReady = false;
+static bool Chimera_FlashXMapping = false;
+static size_t Chimera_FlashXRadius = 0;
+static std::vector<double> Chimera_FlashXReference;
+static const size_t Chimera_FlashXTheta = 14, Chimera_FlashXPhi = 59, Chimera_FlashXProgenitor = 425;
 // =======================================================================================
 
 // source metadata owned by Read_Chimera.cpp
-extern size_t Chimera_NVar;
+extern size_t Chimera_NVar, Chimera_RadialOffset;
+extern std::vector<double> Chimera_NativeRadiusCenter;
 extern std::vector<double> Chimera_RadiusEdge, Chimera_ThetaEdge, Chimera_PhiEdge;
 extern std::vector<double> Chimera_RadiusVolumeCenter, Chimera_ThetaVolumeCenter, Chimera_PhiCenter;
 extern std::vector<double> Chimera_ProgenitorRadiusCenter, Chimera_ProgenitorRadiusEdge, Chimera_ProgenitorState;
@@ -42,7 +38,6 @@ void Chimera_Spherical2Cartesian( double Theta, double Phi, double VelR, double 
 void Chimera_Radial2Cartesian( double VelR, const double RadialUnit[], double VelCartesian[] );
 static ChimeraBracket_t Chimera_FindBracket( const std::vector<double>& a, double q );
 static double Chimera_ClampCos( double q );
-static const double* Chimera_GetTileCell( const ChimeraTile_t& tile, size_t p, size_t t, size_t r );
 static const double* Chimera_GetCell( size_t grid, size_t p, size_t t, size_t r );
 static void Chimera_NormalizeMassFractions( std::vector<double>& State );
 static std::vector<double> Chimera_SampleChimera( double Radius_cm, const std::array<double, 3>& RadialUnit, bool ExtendInner );
@@ -79,43 +74,18 @@ static double Chimera_ClampCos( double q )
 
 
 //-------------------------------------------------------------------------------------------------------
-// Function    :  Chimera_GetTileCell
-// Description :  Locate a source cell in a flattened cached tile
-// Parameter   :  tile : cached data; p/t/r : source indices
-// Return      :  Pointer to one source-cell state
-//-------------------------------------------------------------------------------------------------------
-static const double* Chimera_GetTileCell( const ChimeraTile_t& tile, size_t p, size_t t, size_t r )
-{
-   return tile.Data.data()+(((p-tile.Key[1])*tile.NTheta+t-tile.Key[2])*tile.NR+r-tile.Key[3])*Chimera_NVar;
-}
-
-
-//-------------------------------------------------------------------------------------------------------
 // Function    :  Chimera_GetCell
-// Description :  Reuse or load the source tile containing a requested cell
+// Description :  Locate a source cell in immutable resident storage; never read files during mapping
 // Parameter   :  grid/p/t/r : source indices
 // Return      :  Pointer to one source-cell state
 //-------------------------------------------------------------------------------------------------------
 static const double* Chimera_GetCell( size_t grid, size_t p, size_t t, size_t r )
 {
-   std::array<size_t, 4> Key = {{grid, p/Chimera_TILE_PHI*Chimera_TILE_PHI, t/Chimera_TILE_THETA*Chimera_TILE_THETA, r/Chimera_TILE_R*Chimera_TILE_R}};
-   for ( auto it = Chimera_Cache.begin(); it != Chimera_Cache.end(); ++it )
-   {
-      if ( it->Key == Key )
-      {
-         Chimera_Cache.splice(Chimera_Cache.begin(), Chimera_Cache, it);
-         return Chimera_GetTileCell(Chimera_Cache.front(), p, t, r);
-      }
-   }
-   ChimeraTile_t tile;
-   tile.Key = Key;
-   tile.NPhi = std::min<size_t>(Chimera_TILE_PHI, Chimera_PhiCenter.size()-Key[1]);
-   tile.NTheta = std::min<size_t>(Chimera_TILE_THETA, Chimera_ThetaVolumeCenter.size()-Key[2]);
-   tile.NR = std::min<size_t>(Chimera_TILE_R, Chimera_RadiusVolumeCenter.size()-Key[3]);
-   tile.Data = Chimera_ReadStateTile( grid, Key[1], Key[2], Key[3], tile.NPhi, tile.NTheta, tile.NR );
-   Chimera_Cache.push_front(std::move(tile));
-   if ( Chimera_Cache.size()>Chimera_CacheLimit) Chimera_Cache.pop_back( );
-   return Chimera_GetTileCell(Chimera_Cache.front(), p, t, r);
+   if ( !Chimera_ResidentReady )
+      Chimera_Require(false,"preload source before mapping; on-demand file reads are disabled");
+   return Chimera_ResidentState.data() +
+          (((grid*Chimera_PhiCenter.size()+p)*Chimera_ThetaVolumeCenter.size()+t)
+            *Chimera_RadiusVolumeCenter.size()+r)*Chimera_NVar;
 }
 
 
@@ -217,6 +187,76 @@ static std::vector<double> Chimera_SampleProgenitor( double Radius_cm, const std
 }
 
 
+// Match the supplied Flash-X D9.6 3D prescription. Indices are defined from
+// the ORIGINAL stored dimensions, never from the physical/cropped count.
+void Chimera_ConfigureFlashXMapping( double &JoinStart_cm, double &JoinEnd_cm )
+{
+   Chimera_Require(!Chimera_NativeRadiusCenter.empty(),
+                    "Flash-X mapping requires native /mesh/x_cf radial centers");
+   const size_t StoredNR = Chimera_NativeRadiusCenter.size();
+   Chimera_Require(StoredNR>21,"Flash-X mapping requires at least 22 stored radial entries");
+   const size_t Cutoff = StoredNR-21; // Fortran nx_chim-20 -> zero-based index
+   Chimera_Require(Cutoff>=Chimera_RadialOffset &&
+                    Cutoff-Chimera_RadialOffset<Chimera_RadiusVolumeCenter.size(),
+                    "Flash-X cutoff lies outside physical radial_index_bound");
+   Chimera_Require(Chimera_ThetaVolumeCenter.size()>Chimera_FlashXTheta &&
+                    Chimera_PhiCenter.size()>Chimera_FlashXPhi,
+                    "Flash-X bridge requires Yin theta index 15 and phi index 60 (Fortran)");
+   Chimera_Require(Chimera_ProgenitorRadiusCenter.size()>Chimera_FlashXProgenitor,
+                    "Flash-X bridge requires progenitor row 426 (Fortran)");
+   const double Start = Chimera_NativeRadiusCenter[Cutoff];
+   const double End = Chimera_ProgenitorRadiusCenter[Chimera_FlashXProgenitor];
+   Chimera_Require(Start>0. && End>Start &&
+                    Chimera_ProgenitorRadiusEdge[Chimera_FlashXProgenitor]>Start,
+                    "invalid Flash-X bridge endpoints");
+   JoinStart_cm = Start; JoinEnd_cm = End;
+   Chimera_FlashXRadius = Cutoff-Chimera_RadialOffset;
+   // Retain the exact reference cell and all neighbors needed to interpolate
+   // at/below the cutoff. A valid neighbor above the center is kept if needed.
+   const auto Bracket = Chimera_FindBracket(Chimera_RadiusVolumeCenter,Start*Start*Start/3.);
+   const size_t RetainedNR = std::max(Chimera_FlashXRadius+1,Bracket.Idx+2);
+   Chimera_Require(RetainedNR>=2 && Start>=Chimera_RadiusEdge[Chimera_FlashXRadius] &&
+                    Start<=Chimera_RadiusEdge[Chimera_FlashXRadius+1],
+                    "Flash-X reference x_cf lies outside its radial cell");
+   Chimera_RadiusVolumeCenter.resize(RetainedNR);
+   Chimera_RadiusEdge.resize(RetainedNR+1);
+   Chimera_FlashXReference.clear();
+   Chimera_FlashXMapping = true;
+#  ifndef CHIMERA_IMPORT_STANDALONE
+   if ( MPI_Rank==0 )
+      Aux_Message(stdout,"   Flash-X mapping: stored Nr=%zu, cutoff C index=%zu, retained radial cells=%zu; bridge %.17g -> %.17g cm\n",
+                  StoredNR,Cutoff,RetainedNR,Start,End);
+#  endif
+}
+
+void Chimera_PrepareFlashXBridge()
+{
+   if ( !Chimera_FlashXMapping ) return;
+   const double *Reference = Chimera_GetCell(0,Chimera_FlashXPhi,Chimera_FlashXTheta,Chimera_FlashXRadius);
+   Chimera_FlashXReference.assign(Reference,Reference+Chimera_NVar);
+}
+
+static std::vector<double> Chimera_SampleFlashXBridge( double Radius_cm,
+                    const std::array<double,3>& RadialUnit, double Start, double End )
+{
+   Chimera_Require(!Chimera_FlashXReference.empty(),"Flash-X bridge was not prepared before sampling");
+   // Composition, Ye and SumY follow the progenitor at the query radius rather
+   // than being blended from the fixed ray. Full-network Ye renormalization is
+   // a separate operation and is not introduced by this bridge update.
+   std::vector<double> State = Chimera_SampleProgenitor(Radius_cm,RadialUnit,false);
+   const double *Outer = Chimera_ProgenitorState.data()+Chimera_FlashXProgenitor*Chimera_NVar;
+   const double Weight = (Radius_cm-Start)/(End-Start);
+   for ( const int v : {CHIM_DENS,CHIM_TEMP,CHIM_PRES,CHIM_EINT_SPEC} )
+      State[v] = (1.-Weight)*Chimera_FlashXReference[v]+Weight*Outer[v];
+   const double VelWeight = (Radius_cm-Start)/
+                            (Chimera_ProgenitorRadiusEdge[Chimera_FlashXProgenitor]-Start);
+   const double VelR = (1.-VelWeight)*Chimera_FlashXReference[CHIM_VELX]+VelWeight*Outer[CHIM_VELX];
+   // Flash-X's spherical bridge suppresses both transverse components. Rotate
+   // that same physical radial vector into our full Cartesian target frame.
+   Chimera_Radial2Cartesian(VelR,RadialUnit.data(),State.data()+CHIM_VELX);
+   return State;
+}
+
 //-------------------------------------------------------------------------------------------------------
 // Function    :  Chimera_Sample
 // Description :  Sample a radial-only profile or select CHIMERA, bridge or progenitor data
@@ -243,6 +283,8 @@ std::vector<double> Chimera_Sample( double x, double y, double z, double JoinSta
       State = Chimera_SampleProgenitor(Radius_cm, RadialUnit, WindExterior);
    }
    else if ( Radius_cm <= JoinStart_cm) State = Chimera_SampleChimera(Radius_cm, RadialUnit, ExtendInner );
+   else if ( Chimera_FlashXMapping && Radius_cm<=JoinEnd_cm )
+      State = Chimera_SampleFlashXBridge(Radius_cm,RadialUnit,JoinStart_cm,JoinEnd_cm);
    else if ( Radius_cm<JoinEnd_cm )
    {
       State = Chimera_SampleChimera(JoinStart_cm, RadialUnit, ExtendInner);
@@ -258,27 +300,79 @@ std::vector<double> Chimera_Sample( double x, double y, double z, double JoinSta
 }
 
 
-//-------------------------------------------------------------------------------------------------------
-// Function    :  Chimera_ClearCache
-// Description :  Release cached source tiles after initialization or before closing a source
-// Parameter   :  None
-// Return      :  None
-//-------------------------------------------------------------------------------------------------------
-void Chimera_ClearCache()
+// Full reduced source storage. HDF5 is used only here, before any mapping threads run.
+// Read bounded slabs so the full native isotope network is never retained globally.
+size_t Chimera_SourceSizeBytes()
 {
-   Chimera_Cache.clear();
+   if ( Chimera_RadiusEdge.empty() ) return 0; // radial-only progenitor
+   size_t Bytes = sizeof(double);
+   for ( const size_t Extent : {size_t(2), Chimera_PhiCenter.size(),
+                               Chimera_ThetaVolumeCenter.size(), Chimera_RadiusVolumeCenter.size(), Chimera_NVar} )
+   {
+      Chimera_Require( Extent > 0 && Bytes <= std::numeric_limits<size_t>::max()/Extent,
+                       "resident source size overflows address space" );
+      Bytes *= Extent;
+   }
+   return Bytes;
 }
 
-//-------------------------------------------------------------------------------------------------------
-// Function    :  Chimera_SetCacheCapacity
-// Description :  Set the maximum number of cached source tiles per rank
-// Parameter   :  CacheTiles : positive tile capacity
-// Return      :  None
-//-------------------------------------------------------------------------------------------------------
-void Chimera_SetCacheCapacity( const size_t CacheTiles )
+bool Chimera_SourceIsResident()
 {
-   Chimera_Require( CacheTiles > 0, "cache must hold at least one tile" );
-   Chimera_CacheLimit = CacheTiles;
+   return Chimera_ResidentReady || Chimera_RadiusEdge.empty();
+}
+
+size_t Chimera_PreloadSource( const double MaxGiB )
+{
+   Chimera_Require( std::isfinite(MaxGiB) && MaxGiB >= 0., "invalid preload memory limit" );
+   const size_t Bytes = Chimera_SourceSizeBytes();
+   Chimera_Require( MaxGiB == 0. || double(Bytes)/(1024.*1024.*1024.) <= MaxGiB,
+                    "resident source exceeds the supplied memory limit per MPI rank" );
+   if ( Bytes == 0 || Chimera_ResidentReady ) return Bytes;
+   try { Chimera_ResidentState.resize(Bytes/sizeof(double)); }
+   catch ( const std::bad_alloc& )
+   {
+      Chimera_Require( false, "cannot allocate resident source; provide more memory per MPI rank" );
+   }
+   const size_t NP = Chimera_PhiCenter.size(), NT = Chimera_ThetaVolumeCenter.size();
+   const size_t NR = Chimera_RadiusVolumeCenter.size();
+   // At most 4 phi x all theta x 128 radial cells of full composition in temporary storage.
+   for ( size_t g=0; g<2; ++g )
+   for ( size_t p=0; p<NP; p+=4 )
+   for ( size_t r=0; r<NR; r+=128 )
+   {
+      const size_t Np = std::min<size_t>(4,NP-p), Nr = std::min<size_t>(128,NR-r);
+      std::vector<double> Slab;
+#     if !defined CHIMERA_IMPORT_STANDALONE && !defined SERIAL
+      // Rank 0 reads full native composition once; broadcast only the reduced state.
+      // All HDF5 and MPI operations precede threaded sampling.
+      const size_t Values = Np*NT*Nr*Chimera_NVar;
+      Chimera_Require( Values <= size_t(std::numeric_limits<int>::max()), "preload broadcast slab exceeds MPI count limit" );
+      if ( MPI_Rank == 0 ) Slab = Chimera_ReadStateTile(g,p,0,r,Np,NT,Nr);
+      else Slab.resize(Values);
+      MPI_Bcast(Slab.data(),int(Values),MPI_DOUBLE,0,MPI_COMM_WORLD);
+#     else
+      Slab = Chimera_ReadStateTile(g,p,0,r,Np,NT,Nr);
+#     endif
+      for ( size_t ip=0; ip<Np; ++ip )
+      for ( size_t t=0; t<NT; ++t )
+      {
+         const double *From = Slab.data()+(ip*NT+t)*Nr*Chimera_NVar;
+         double *To = Chimera_ResidentState.data()+(((g*NP+p+ip)*NT+t)*NR+r)*Chimera_NVar;
+         std::copy(From,From+Nr*Chimera_NVar,To);
+      }
+   }
+   Chimera_ResidentReady = true;
+   return Bytes;
+}
+
+void Chimera_FreeMappingData()
+{
+   // Called after all initialization threads have joined, or before loading another source.
+   Chimera_ResidentReady = false;
+   Chimera_FlashXMapping = false;
+   Chimera_FlashXRadius = 0;
+   std::vector<double>().swap(Chimera_FlashXReference);
+   std::vector<double>().swap(Chimera_ResidentState);
 }
 
 #endif // standalone mapper or HYDRO + HDF5
