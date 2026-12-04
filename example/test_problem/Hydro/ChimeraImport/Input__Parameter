@@ -1,0 +1,52 @@
+# simulation scale
+BOX_SIZE                     6.4e9         # box width in code units
+NX0_TOT_X                    64
+NX0_TOT_Y                    64
+NX0_TOT_Z                    64
+END_T                        0.0
+END_STEP                     0            # write the initial snapshot at step zero
+
+# test problem
+TESTPROB_ID                  53           # ChimeraImport
+
+# code units (cgs)
+OPT__UNIT                    1
+UNIT_L                       1.0
+UNIT_M                       1.0
+UNIT_T                       1.0
+
+# fluid boundary conditions (2=outflow)
+OPT__BC_FLU_XM               2
+OPT__BC_FLU_XP               2
+OPT__BC_FLU_YM               2
+OPT__BC_FLU_YP               2
+OPT__BC_FLU_ZM               2
+OPT__BC_FLU_ZP               2
+
+# refinement and initialization
+MAX_LEVEL                    8            # 31.25 km finest cells
+OMP_NTHREAD                  16
+
+OPT__FLAG_RADIAL             1            # seed the central levels
+OPT__FLAG_USER               1            # Cutout interface
+OPT__FLAG_RHO_GRADIENT       1            # relative density jumps
+FLAG_BUFFER_SIZE             1
+OPT__INIT                    1            # initialize with SetGridIC
+
+# snapshot output
+OPT__OUTPUT_TOTAL            1            # HDF5
+OPT__OUTPUT_MODE             1            # output by step
+OUTPUT_STEP                  1
+OPT__OUTPUT_PRES             1
+OPT__OUTPUT_TEMP             1
+
+OPT__BC_POT        2    # isolated gravity boundary
+OPT__SELF_GRAVITY  1    # enable self-gravity
+
+# memory management
+OPT__REUSE_MEMORY    1    # (0=off, 1=on, 2=aggressive); 1 frees old patch memory during load balancing
+OPT__MEMORY_POOL     0    # (0=off, 1=on); disable patch-memory preallocation
+
+# diagnostic checks
+OPT__CK_FINITE               0    # disable the slow finite-value scan and its per-cell EOS calculations
+OPT__CK_NORMALIZE_PASSIVE    1    # retain the species-normalization check

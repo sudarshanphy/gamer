@@ -1,0 +1,13 @@
+# problem-specific runtime parameters
+Chimera_BaseName             IC/chimera/chimera_02560_grid      # prefix before _1_01.h5 or _grid_1_01.h5
+Chimera_Progenitor           IC/d96xn160.txt          # outer radial profile
+Chimera_FilesPerGrid         18                       # number of files in each Yin/Yang grid
+Chimera_Species              ni56,ni60,fe56,co56,h1,he4,c12,o16,si28,ar40
+
+# thermal initialization
+Chimera_EnergyMode           1                        # use density and pressure with Helmholtz
+
+# uniform core (cgs)
+Chimera_CoreRadius           5.0e7                    # 500 km patch-center cutoff
+Chimera_CoreDensity          1.0e-8                    # g/cm^3
+Chimera_CorePressure         1.0e26                   # dyn/cm^2

@@ -1,5 +1,6 @@
 #!/bin/sh
 # Run from the GAMER src directory, beside configure.py.
-exec python3 configure.py --model=HYDRO --eos=USER --flu_scheme=MHM_RP \
-    --hdf5=true --double=true --gpu=false --mpi=false --openmp=false \
-    --gravity=false --mhd=false --nlevel=5 --passive=14 "$@"
+# Ten selected isotopes plus X_aux, Ye, SumY, and Cutout.
+exec python3 configure.py --machine=eureka_gnu --model=HYDRO --eos=USER --flu_scheme=MHM_RP \
+    --hdf5=true --double=true --gpu=false --mpi=true --openmp=true \
+    --gravity=true --fftw=FFTW3 --mhd=false --nlevel=9 --patch_size=8 --passive=14 "$@"
