@@ -542,6 +542,7 @@ static void Output_HDF5_UserPara( HDF5_Output_t *HDF5_UserPara )
 {
    HDF5_UserPara->Add( "Chimera_SourceTime_s", &Chimera_SourceTime );
    HDF5_UserPara->Add( "Chimera_BounceTime_s", &Chimera_BounceTime );
+   HDF5_UserPara->Add( "Chimera_CutoutMass", &Chimera_CutoutMass );
 }
 
 static void Init_CutoutMass()
@@ -605,6 +606,43 @@ static void Init_CutoutMass()
 }
 
 
+#ifdef GRAVITY  // These gravity variables exist only when GAMER is compiled with gravity
+
+static void UpdateCutoutGravityParameters( const double Time, const int Level )
+{
+   // GAMER's callback requires Time and Level, although this function does not use them.
+
+   ExtAcc_AuxArray[0] = amr->BoxCenter[0];  // Store source x coordinate; BoxCenter[0] means box-center x
+   ExtAcc_AuxArray[1] = amr->BoxCenter[1];  // Store source y coordinate; BoxCenter[1] means box-center y
+   ExtAcc_AuxArray[2] = amr->BoxCenter[2];  // Store source z coordinate; BoxCenter[2] means box-center z
+   ExtAcc_AuxArray[3] = NEWTON_G*Chimera_CutoutMass;  // Store G times the current central mass, in code units
+   ExtAcc_AuxArray[4] = 0.0;  // [4]: softening length; zero selects an unsoftened point mass
+
+#  ifdef GPU
+   CUAPI_SetConstMemory_ExtAccPot();  // Copy updated gravity parameters from CPU to GPU
+#  endif
+}
+
+// Declare existing GAMER functions so this file can call them.
+void SetCPUExtAcc_PointMass( ExtAcc_t &FunctionPointer );
+
+#  ifdef GPU
+void SetGPUExtAcc_PointMass( ExtAcc_t &FunctionPointer );
+#  endif
+
+
+static void InitializeCutoutAcceleration()
+{
+   SetCPUExtAcc_PointMass( CPUExtAcc_Ptr );  // Set GAMER's CPU acceleration pointer to its built-in point-mass routine
+
+#  ifdef GPU
+   SetGPUExtAcc_PointMass( GPUExtAcc_Ptr );  // Set GAMER's GPU acceleration pointer to the corresponding GPU routine
+#  endif
+}
+
+#endif
+
+
 //-------------------------------------------------------------------------------------------------------
 // Function    :  Init_TestProb_Hydro_ChimeraImport
 // Description :  Validate, initialize and register the CHIMERA test-problem callbacks
@@ -632,6 +670,11 @@ void Init_TestProb_Hydro_ChimeraImport()
    End_User_Ptr                   = End_ChimeraImport;
    Output_HDF5_InputTest_Ptr       = LoadInputTestProb;
    Output_HDF5_UserPara_Ptr        = Output_HDF5_UserPara;
+#  ifdef GRAVITY
+   Init_ExtAcc_Ptr = InitializeCutoutAcceleration;  // Select the point-mass functions during gravity initialization
+   Poi_UserWorkBeforePoisson_Ptr = UpdateCutoutGravityParameters;  // Supply the center and latest GM before each gravity calculation
+#  endif
+
 #  endif
 
    if ( MPI_Rank == 0 )    Aux_Message( stdout, "%s ... done\n", __FUNCTION__ );

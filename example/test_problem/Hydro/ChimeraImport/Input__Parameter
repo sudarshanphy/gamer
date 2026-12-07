@@ -42,6 +42,7 @@ OPT__OUTPUT_TEMP             1
 
 OPT__BC_POT        2    # isolated gravity boundary
 OPT__SELF_GRAVITY  1    # enable self-gravity
+OPT__EXT_ACC       1    # enable central point-mass acceleration
 
 # memory management
 OPT__REUSE_MEMORY    1    # (0=off, 1=on, 2=aggressive); 1 frees old patch memory during load balancing
