@@ -28,6 +28,7 @@ static double Chimera_CoreRadius;                             // uniform core ra
 static double Chimera_CoreDensity;                            // uniform core density [g/cm^3]
 static double Chimera_CorePressure;                           // uniform core pressure [dyn/cm^2]
 static size_t Chimera_ArgonSlot;
+static double Chimera_CutoutMass = 0.0;                       // excised mass in GAMER code units
 static FieldIdx_t Idx_Cutout = Idx_Undefined;
 static int Chimera_EnergyMode;                                // 1: pressure, 2: imported energy, 3: temperature
 static bool Chimera_UseTempGuess;                             // seed non-core Helmholtz initialization from mapped T
@@ -83,8 +84,8 @@ static void Validate()
 #  if defined MHD || defined SRHD || defined COMOVING || defined PARTICLE
    Aux_Error( ERROR_INFO, "ChimeraImport supports non-comoving, nonrelativistic hydro without MHD/particles !!\n" );
 #  endif
-#  if ( EOS != EOS_GAMMA && EOS != EOS_USER && !( defined EOS_HELMHOLTZ && EOS == EOS_HELMHOLTZ ) )
-   Aux_Error( ERROR_INFO, "ChimeraImport requires gamma-law or Helmholtz EOS !!\n" );
+#  if ( EOS != EOS_USER && !( defined EOS_HELMHOLTZ && EOS == EOS_HELMHOLTZ ) )
+   Aux_Error( ERROR_INFO, "ChimeraImport requires Helmholtz EOS !!\n" );
 #  endif
 
    if ( OPT__INIT != INIT_BY_FUNCTION && OPT__INIT != INIT_BY_RESTART )
@@ -203,8 +204,6 @@ static void SetParameter()
    const int NPassiveExpected = Chimera_SpeciesNames.size() + 1  // Cutout
 #                                    if ( EOS == EOS_USER )
                                 + 2  // Ye and SumY
-#                                    elif ( EOS == EOS_GAMMA )
-                                + 1  // Ye
 #                                    endif
                                 ;
    if ( NCOMP_PASSIVE_USER != NPassiveExpected )
@@ -425,7 +424,7 @@ static void SetGridIC( real fluid[], const double x, const double y, const doubl
 
    const real Dens = State[CHIM_DENS] / UNIT_D;
    fluid[DENS] = Dens;
-   fluid[Idx_Cutout] = InCore ? 1.0 : 0.0;
+   fluid[Idx_Cutout] = InCore ? 1.0 : -1.0;
    for ( int d=0; d<3; d++ )    fluid[MOMX+d] = Dens*State[CHIM_VELX+d]/UNIT_V;
    for ( size_t v=0; v<Chimera_SpeciesIdx.size(); v++ )
       fluid[Chimera_SpeciesIdx[v]] = Dens*State[CHIM_SPECIES_BEGIN+v];
@@ -545,6 +544,66 @@ static void Output_HDF5_UserPara( HDF5_Output_t *HDF5_UserPara )
    HDF5_UserPara->Add( "Chimera_BounceTime_s", &Chimera_BounceTime );
 }
 
+static void Init_CutoutMass()
+{
+   if ( OPT__INIT != INIT_BY_FUNCTION ) return;  // Only compute for fresh initialization; restart handling comes later
+
+   double LocalCutoutMass = 0.0;  // Mass contributed by this MPI rank
+
+   for ( int Level=0; Level<NLEVEL; ++Level )  // Visit every AMR level
+   {
+      const int FluidBuffer = amr->FluSg[Level];  // Select the current fluid-data buffer
+      const double CellWidth = amr->dh[Level];   // Cell width at this level, in code units
+      const double CellVolume = CellWidth*CellWidth*CellWidth;
+
+#     ifdef OPENMP
+#     pragma omp parallel for reduction(+:LocalCutoutMass) schedule(static) // Sum thread-private masses within this rank
+#     endif
+      for ( int PatchID=0; PatchID<amr->NPatchComma[Level][1]; ++PatchID )  // Real local patches; excludes MPI buffer patches
+      {
+				 const auto *GeometryPatch = amr->patch[0][Level][PatchID];            // Geometry and AMR tree
+         const auto *FluidPatch = amr->patch[FluidBuffer][Level][PatchID];     // Current fluid state
+         
+         if ( GeometryPatch->son != -1 ) continue;  // Skip patches with children
+
+         for ( int k=0; k<PS1; ++k )  // PS1 is the number of cells along each patch dimension
+         for ( int j=0; j<PS1; ++j )
+         for ( int i=0; i<PS1; ++i )
+         {
+            if ( FluidPatch->fluid[Idx_Cutout][k][j][i] < 0.0 ) continue;  // Skip cells outside the saved cutout mask
+
+            const double x = GeometryPatch->EdgeL[0] + (i+0.5)*CellWidth;  // Cell-center x; EdgeL is the patch's lower edge
+            const double y = GeometryPatch->EdgeL[1] + (j+0.5)*CellWidth;  // Cell-center y, in code units
+            const double z = GeometryPatch->EdgeL[2] + (k+0.5)*CellWidth;  // Cell-center z, in code units
+
+            const double x_cm = (x-amr->BoxCenter[0])*UNIT_L;  // Position relative to box center, converted to cm
+            const double y_cm = (y-amr->BoxCenter[1])*UNIT_L;
+            const double z_cm = (z-amr->BoxCenter[2])*UNIT_L;
+
+            const std::vector<double> OriginalState =
+               Chimera_Sample( x_cm, y_cm, z_cm,  // Read original CHIMERA material instead of grid fluff
+                               Chimera_JoinStart, Chimera_JoinEnd,
+                               Chimera_ExtendInner, Chimera_WindExterior );
+
+            const double DensityCGS = OriginalState[CHIM_DENS];  // Original density in g/cm^3
+
+            if ( !std::isfinite(DensityCGS) || DensityCGS <= 0.0 )
+               Aux_Error( ERROR_INFO, "Invalid cutout source density: %g !!\n", DensityCGS );  // Stop on invalid source data
+
+            const double DensityCode = DensityCGS/UNIT_D;  // Convert density to GAMER code units
+            LocalCutoutMass += DensityCode*CellVolume;     // Add this cell's original mass
+         }
+      }
+   }
+
+   MPI_Allreduce( &LocalCutoutMass, &Chimera_CutoutMass,
+                  1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD );  // Sum all ranks; return the global mass to every rank
+
+   if ( MPI_Rank == 0 )  // Print once, from rank zero
+      Aux_Message( stdout, "   Initial cutout mass = %13.7e g\n",
+                   Chimera_CutoutMass*UNIT_M );  // Convert code mass to grams
+}
+
 
 //-------------------------------------------------------------------------------------------------------
 // Function    :  Init_TestProb_Hydro_ChimeraImport
@@ -567,6 +626,7 @@ void Init_TestProb_Hydro_ChimeraImport()
 #  endif
    Init_Field_User_Ptr            = AddNewField;
    Init_Function_User_Ptr         = SetGridIC;
+	 Init_User_Ptr                  = Init_CutoutMass; // mass in the cutout
    Flag_User_Ptr                  = Flag_CutoutBoundary;
    Init_User_AfterPoisson_Ptr     = Init_User_AfterPoisson;
    End_User_Ptr                   = End_ChimeraImport;
