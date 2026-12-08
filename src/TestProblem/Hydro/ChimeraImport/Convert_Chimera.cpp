@@ -1,5 +1,8 @@
 #include "GAMER.h"
 
+// Numerical conversions only: source energy reference and velocity rotations.
+// These functions do not read files, select regions or change the mapped density.
+
 #if ( MODEL == HYDRO && defined SUPPORT_HDF5 )
 #include "Chimera_State.h"
 #include <cmath>
@@ -16,7 +19,6 @@ double Chimera_ConvertSpecificEnergy( const double EintNative, const double Bind
    // shift the binding reference by 8.9 mev per baryon and add the electron-fraction correction
    return EintNative + ( (BindingPerBaryon-8.9)*MeVPerBaryon2CGS + RestMassYe*Ye );
 }
-
 
 // rotate physical radial, polar and azimuthal velocities into global cartesian components
 // apply the yang-to-global rotation when the source belongs to the yang patch
@@ -43,11 +45,13 @@ void Chimera_Spherical2Cartesian( const double Theta, const double Phi, const do
    }
 }
 
-
 // multiply a radial speed by the global radial unit vector to obtain cartesian velocity
 void Chimera_Radial2Cartesian( const double VelR, const double RadialUnit[], double VelCartesian[] )
 {
-   for ( int d=0; d<3; d++ )    VelCartesian[d] = VelR*RadialUnit[d];
+   for ( int d=0; d<3; d++ )
+   {
+      VelCartesian[d] = VelR*RadialUnit[d];
+   }
 }
 
 #endif // hydro + hdf5

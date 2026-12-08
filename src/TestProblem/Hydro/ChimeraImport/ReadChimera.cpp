@@ -1,5 +1,10 @@
 #include "GAMER.h"
 
+// Reading flow: Chimera_LoadNative reads mesh/isotope metadata and the progenitor.
+// Chimera_PreloadSource then requests slabs through Chimera_ReadStateTile.
+// Chimera_LoadPrepared is the alternative prepared-file entry point.
+// No HDF5 reading is performed inside cell interpolation.
+
 #if ( MODEL == HYDRO && defined SUPPORT_HDF5 )
 #include "Chimera_State.h"
 #include <hdf5.h>
@@ -44,10 +49,12 @@ static std::vector<double> Chimera_ReadTile( size_t grid, size_t p, size_t t, si
 // stop with a gamer error when a source-data condition is false
 void Chimera_Require( bool Condition, const std::string& Message )
 {
-   if ( Condition ) return;
+   if ( Condition )
+   {
+      return;
+   }
    Aux_Error( ERROR_INFO, "CHIMERA import: %s\n", Message.c_str() );
 }
-
 
 // return the dimensions of an open hdf5 dataset in c axis order
 // a scalar returns an empty dimension list
@@ -68,52 +75,62 @@ static std::vector<hsize_t> Chimera_GetDatasetShape( hid_t dataset )
    return dims;
 }
 
-
 // read a complete numeric hdf5 dataset into a flat double array
 // reject invalid dimensions, size overflow and nonfinite values
-static std::vector<double> Chimera_ReadDataset( hid_t FileID, const char* name )
+static std::vector<double> Chimera_ReadDataset( hid_t FileID, const char *Name )
 {
-   const hid_t d = H5Dopen2(FileID, name, H5P_DEFAULT);
-   Chimera_Require( d >= 0, "HDF5 operation failed" );
-   auto dims = Chimera_GetDatasetShape(d);
-   // an hdf5 scalar has no dimensions and contains one value.
-   size_t n = 1;
-   for ( auto x : dims )
-   {
-      Chimera_Require(x > 0 && n <= size_t(-1)/x, "array size overflow");
-      n *= x;
-   }
-   std::vector<double> a(n);
-   Chimera_Require(H5Dread(d, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, a.data()) >= 0, name);
-   for ( double x : a) Chimera_Require(std::isfinite(x), std::string("nonfinite ") + name );
-   H5Dclose( d );
-   return a;
-}
+   // Open the dataset and calculate how many values its dimensions contain.
+   const hid_t Dataset = H5Dopen2(FileID, Name, H5P_DEFAULT);
+   Chimera_Require( Dataset >= 0, "HDF5 operation failed" );
+   const std::vector<hsize_t> Dimensions = Chimera_GetDatasetShape(Dataset);
+   size_t NValue = 1; // A scalar dataset contains one value.
 
+   for ( size_t d=0; d<Dimensions.size(); d++ )
+   {
+      const hsize_t Size = Dimensions[d];
+      Chimera_Require( Size>0 && NValue<=size_t(-1)/Size, "array size overflow" );
+      NValue *= Size;
+   }
+
+   // Read once, check the values, then close the dataset.
+   std::vector<double> Values(NValue);
+   Chimera_Require( H5Dread(Dataset, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, Values.data()) >= 0, Name );
+   for ( size_t v=0; v<NValue; v++ )
+   {
+      Chimera_Require( std::isfinite(Values[v]), std::string("nonfinite ")+Name );
+   }
+   H5Dclose(Dataset);
+   return Values;
+}
 
 // require at least two strictly increasing source coordinates
 void Chimera_CheckAxis( const std::vector<double>& a )
 {
    Chimera_Require(a.size() >= 2, "axis needs at least two points");
-   for ( size_t i = 1; i<a.size(); ++i) Chimera_Require(a[i] > a[i-1], "axis must increase" );
+   for ( size_t i = 1; i<a.size(); ++i)
+   {
+      Chimera_Require(a[i] > a[i-1], "axis must increase" );
+   }
 }
-
 
 // return element symbols indexed by nuclear charge
 // index zero represents a neutron
 const std::vector<std::string>& Chimera_GetElementNames()
 {
-   static const std::vector<std::string> result = []
+   // Index is nuclear charge; entry zero is used for a free neutron.
+   static const char *Names[] =
    {
-      std::istringstream in("n h he li be b c n o f ne na mg al si p s cl ar k ca sc ti v cr mn fe co ni cu zn ga ge as se br kr rb sr y zr nb mo tc ru rh pd ag cd in sn sb te i xe cs ba la ce pr nd pm sm eu gd tb dy ho er tm yb lu hf ta w re os ir pt au hg tl pb bi po at rn fr ra ac th pa u");
-      std::vector<std::string> a;
-      std::string s;
-      while (in>>s) a.push_back(s);
-      return a;
-   }();
-   return result;
+      "n", "h", "he", "li", "be", "b", "c", "n", "o", "f", "ne", "na", "mg", "al", "si",
+      "p", "s", "cl", "ar", "k", "ca", "sc", "ti", "v", "cr", "mn", "fe", "co", "ni", "cu",
+      "zn", "ga", "ge", "as", "se", "br", "kr", "rb", "sr", "y", "zr", "nb", "mo", "tc", "ru",
+      "rh", "pd", "ag", "cd", "in", "sn", "sb", "te", "i", "xe", "cs", "ba", "la", "ce", "pr",
+      "nd", "pm", "sm", "eu", "gd", "tb", "dy", "ho", "er", "tm", "yb", "lu", "hf", "ta", "w",
+      "re", "os", "ir", "pt", "au", "hg", "tl", "pb", "bi", "po", "at", "rn", "fr", "ra", "ac",
+      "th", "pa", "u"
+   };
+   static const std::vector<std::string> Elements( Names, Names+sizeof(Names)/sizeof(Names[0]) );
+   return Elements;
 }
-
 
 // convert integer mass number and nuclear charge into an isotope label
 // return n for a neutron and an element symbol plus mass number otherwise
@@ -121,9 +138,15 @@ static std::string Chimera_GetIsotopeName( double a, double z )
 {
    Chimera_Require(std::isfinite(a) && std::isfinite(z) && a >= 1 && z >= 0 && z<a+1 &&
    a == std::floor(a) && z == std::floor(z) && z<Chimera_GetElementNames().size(), "invalid isotope A/Z");
-   return a == 1 && z == 0 ? "n" : Chimera_GetElementNames()[size_t(z)]+std::to_string(int(a));
+   if ( a == 1 && z == 0 )
+   {
+      return "n";
+   }
+   else
+   {
+      return Chimera_GetElementNames()[size_t(z)]+std::to_string(int(a));
+   }
 }
-
 
 // resolve the native filename prefix from the supplied basename
 // recognize both the _grid_ and plain underscore naming conventions
@@ -132,14 +155,18 @@ static std::string Chimera_GetNativePrefix( const std::string& BaseName )
    const std::string suffix = "_grid_";
    Chimera_Require(!BaseName.empty(), "empty native basename");
    if ( BaseName.size() >= suffix.size() && BaseName.compare(BaseName.size()-suffix.size(), suffix.size(), suffix) == 0 )
+   {
       return BaseName;
+   }
 
    // check the first slab once and use the same naming convention for both grids.
    const std::string GridPrefix = BaseName + suffix;
-   if ( std::ifstream(GridPrefix + "1_01.h5") )  return GridPrefix;
+   if ( std::ifstream(GridPrefix + "1_01.h5") )
+   {
+      return GridPrefix;
+   }
    return BaseName + "_";
 }
-
 
 // validate imported mass fractions and add unrepresented mass to the last aux entry
 // clip small negative roundoff and normalize the complete fraction array
@@ -155,9 +182,11 @@ void Chimera_CompleteMassFractions( double* x, size_t count )
    Chimera_Require(sum <= 1.+1.e-3, "input mass fractions exceed unity");
    x[count-1] += std::max(1.-sum, 0.);
    sum = std::max(1., sum);
-   for ( size_t i = 0;i<count;++i ) x[i] /= sum;
+   for ( size_t i = 0;i<count;++i )
+   {
+      x[i] /= sum;
+   }
 }
-
 
 // construct one native hdf5 filename from zero-based grid and file indices
 // write one-based grid numbers and two-digit one-based file numbers
@@ -167,7 +196,6 @@ static std::string Chimera_GetFileName( size_t grid, size_t block )
    State << Chimera_FilePrefix << grid+1 << '_' << std::setw(2) << std::setfill('0') << block+1 << ".h5";
    return State.str();
 }
-
 
 // read a bounded native hydro and abundance tile, crossing phi-file boundaries as needed
 // retain selected species, include the representative nucleus and convert specific energy
@@ -197,7 +225,10 @@ static std::vector<double> Chimera_ReadTile( size_t grid, size_t p, size_t t, si
          Chimera_Require( space >= 0, "HDF5 operation failed" );
          Chimera_Require(H5Sselect_hyperslab(space, H5S_SELECT_SET, offset, NULL, size, NULL) >= 0, "select native hyperslab");
          Chimera_Require(H5Dread(dataset, H5T_NATIVE_DOUBLE, memory, space, H5P_DEFAULT, values.data()) >= 0, "read native hyperslab");
-         for ( size_t i = 0;i<values.size();++i) result[(done*ntRead*nrRead+i )*Chimera_NVar+v] = values[i];
+         for ( size_t i = 0;i<values.size();++i)
+         {
+            result[(done*ntRead*nrRead+i )*Chimera_NVar+v] = values[i];
+         }
          H5Sclose( space );
          H5Dclose( dataset );
       }
@@ -221,13 +252,25 @@ static std::vector<double> Chimera_ReadTile( size_t grid, size_t p, size_t t, si
       }
       for ( int v = 0;v<2;++v )
       {
-         const hid_t dataset = H5Dopen2(f, v == 0 ? "/abundance/a_nuc_rep_c" : "/abundance/be_nuc_rep_c", H5P_DEFAULT);
+         const char *DatasetName;
+         double *Buffer;
+         if ( v == 0 )
+         {
+            DatasetName = "/abundance/a_nuc_rep_c";
+            Buffer = ar.data();
+         }
+         else
+         {
+            DatasetName = "/abundance/be_nuc_rep_c";
+            Buffer = br.data();
+         }
+         const hid_t dataset = H5Dopen2(f, DatasetName, H5P_DEFAULT);
          Chimera_Require( dataset >= 0, "HDF5 operation failed" );
          Chimera_Require(Chimera_GetDatasetShape(dataset) == std::vector<hsize_t>({Chimera_NPhiPerFile, Chimera_NTheta, Chimera_NR}), "unexpected representative nucleus shape");
          const hid_t space = H5Dget_space(dataset);
          Chimera_Require( space >= 0, "HDF5 operation failed" );
          Chimera_Require(H5Sselect_hyperslab(space, H5S_SELECT_SET, offset, NULL, size, NULL) >= 0, "select representative nucleus");
-         Chimera_Require(H5Dread(dataset, H5T_NATIVE_DOUBLE, memory, space, H5P_DEFAULT, v == 0 ? ar.data() : br.data()) >= 0, "read representative nucleus");
+         Chimera_Require(H5Dread(dataset, H5T_NATIVE_DOUBLE, memory, space, H5P_DEFAULT, Buffer) >= 0, "read representative nucleus");
          H5Sclose( space );
          H5Dclose( dataset );
       }
@@ -244,20 +287,32 @@ static std::vector<double> Chimera_ReadTile( size_t grid, size_t p, size_t t, si
             {
                b += x[j]*Chimera_BindingEnergy[j]/Chimera_MassNumber[j];
                SumY += x[j]/Chimera_MassNumber[j];
-               if ( Chimera_SpeciesMap[j] >= 0 ) State[CHIM_SPECIES_BEGIN+Chimera_SpeciesMap[j]] = x[j];
+               if ( Chimera_SpeciesMap[j] >= 0 )
+               {
+                  State[CHIM_SPECIES_BEGIN+Chimera_SpeciesMap[j]] = x[j];
+               }
             }
          }
          Chimera_Require(total <= 1.+1.e-3, "native mass fractions exceed unity");
          Chimera_Require(std::isfinite(ar[i]) && std::isfinite(br[i]) && (x[nn-1] <= 0. || ar[i]>0.), "invalid representative nucleus");
-         if ( ar[i]>0. ) b += x[nn-1]*br[i]/ar[i];
+         if ( ar[i]>0. )
+         {
+            b += x[nn-1]*br[i]/ar[i];
+         }
 #if ( EOS == EOS_USER || ( defined EOS_HELMHOLTZ && EOS == EOS_HELMHOLTZ ) )
-         if (ar[i]>0.) SumY += x[nn-1]/ar[i];
+         if (ar[i]>0.)
+         {
+            SumY += x[nn-1]/ar[i];
+         }
          State[CHIM_SUMY] = SumY;
 #endif
          State[CHIM_EINT_SPEC] = Chimera_ConvertSpecificEnergy( State[CHIM_EINT_SPEC], b, State[CHIM_YE] );
          State[Chimera_NVar-1] = x[nn-1];
          Chimera_CompleteMassFractions(State+CHIM_SPECIES_BEGIN, Chimera_SpeciesNames.size());
-         for ( size_t v = 0;v<Chimera_NVar;++v) Chimera_Require(std::isfinite(State[v]), "nonfinite native state" );
+         for ( size_t v = 0;v<Chimera_NVar;++v)
+         {
+            Chimera_Require(std::isfinite(State[v]), "nonfinite native state" );
+         }
          if ( !(State[CHIM_DENS] > 0.0 && State[CHIM_TEMP] > 0.0 && State[CHIM_PRES] > 0.0 &&
                 State[CHIM_YE] >= 0.0 && State[CHIM_YE] <= 1.0) )
          {
@@ -281,15 +336,20 @@ static std::vector<double> Chimera_ReadTile( size_t grid, size_t p, size_t t, si
    return result;
 }
 
-
 // close source hdf5 handles and release native, progenitor and mapping storage
 // reset the read counter, physical radial offset and retained species lists
 void Chimera_FreeSource()
 {
    Chimera_FreeMappingData();
    Chimera_SourceReadCount = 0;
-   if ( Chimera_PreparedStateID >= 0 ) H5Dclose( Chimera_PreparedStateID );
-   if ( Chimera_PreparedFileID >= 0 ) H5Fclose( Chimera_PreparedFileID );
+   if ( Chimera_PreparedStateID >= 0 )
+   {
+      H5Dclose( Chimera_PreparedStateID );
+   }
+   if ( Chimera_PreparedFileID >= 0 )
+   {
+      H5Fclose( Chimera_PreparedFileID );
+   }
    Chimera_PreparedStateID = Chimera_PreparedFileID = -1;
    Chimera_UseNative = false;
    Chimera_RadialOffset = 0;
@@ -312,7 +372,6 @@ void Chimera_FreeSource()
    std::vector<std::string>().swap( Chimera_SpeciesNames );
    std::vector<int>().swap( Chimera_SpeciesMap );
 }
-
 
 // load axes, times, species and progenitor states from a prepared hdf5 file
 // keep its state dataset open for preload; this format lacks the helmholtz nuclear abundance field
@@ -340,7 +399,10 @@ void Chimera_LoadPrepared( const char *FileNameIn )
    Chimera_PhiEdge = Chimera_ReadDataset(Chimera_PreparedFileID, "phi_edge");
    Chimera_ProgenitorRadiusCenter = Chimera_ReadDataset(Chimera_PreparedFileID, "progenitor/center");
    Chimera_ProgenitorRadiusEdge = Chimera_ReadDataset(Chimera_PreparedFileID, "progenitor/edge");
-   for ( const auto* a : {&Chimera_RadiusVolumeCenter, &Chimera_ThetaVolumeCenter, &Chimera_PhiCenter, &Chimera_RadiusEdge, &Chimera_ThetaEdge, &Chimera_PhiEdge, &Chimera_ProgenitorRadiusCenter, &Chimera_ProgenitorRadiusEdge}) Chimera_CheckAxis(*a );
+   for ( const auto* a : {&Chimera_RadiusVolumeCenter, &Chimera_ThetaVolumeCenter, &Chimera_PhiCenter, &Chimera_RadiusEdge, &Chimera_ThetaEdge, &Chimera_PhiEdge, &Chimera_ProgenitorRadiusCenter, &Chimera_ProgenitorRadiusEdge})
+   {
+      Chimera_CheckAxis(*a );
+   }
    Chimera_Require(Chimera_RadiusEdge.size() == Chimera_RadiusVolumeCenter.size()+1 && Chimera_ThetaEdge.size() == Chimera_ThetaVolumeCenter.size()+1 && Chimera_PhiEdge.size() == Chimera_PhiCenter.size()+1, "edge/center size mismatch");
    const hid_t sd = H5Dopen2(Chimera_PreparedFileID, "species", H5P_DEFAULT);
    Chimera_Require( sd >= 0, "HDF5 operation failed" );
@@ -357,7 +419,10 @@ void Chimera_LoadPrepared( const char *FileNameIn )
    {
       const char* p = labels.data()+i*width;
       size_t len = 0;
-      while (len<width && p[len]) ++len;
+      while (len<width && p[len])
+      {
+         ++len;
+      }
       Chimera_SpeciesNames.emplace_back(p, len);
    }
    Chimera_Require(!Chimera_SpeciesNames.empty() && Chimera_SpeciesNames.back() == "aux", "missing auxiliary species");
@@ -368,7 +433,6 @@ void Chimera_LoadPrepared( const char *FileNameIn )
    H5Tclose( type );
    H5Dclose( sd );
 }
-
 
 // load the native mesh, physical radial bounds, times and nuclear metadata
 // read the progenitor, match retained isotopes and construct interpolation coordinates
@@ -386,16 +450,26 @@ void Chimera_LoadNative( const char *BaseNameIn, const char *ProgenitorFileIn, c
    Chimera_Require( f >= 0, "cannot open native CHIMERA file " + FirstFile );
    auto dims = Chimera_ReadDataset(f, "/mesh/array_dimensions");
    Chimera_Require(dims.size() == 3, "array_dimensions must contain nr,ntheta,nphi");
-   for ( double d:dims) Chimera_Require(d >= 2 && d == std::floor(d), "invalid native dimension" );
+   for ( double d:dims)
+   {
+      Chimera_Require(d >= 2 && d == std::floor(d), "invalid native dimension" );
+   }
    Chimera_NR = dims[0];
    Chimera_NTheta = dims[1];
    Chimera_NPhi = dims[2];
    Chimera_Require(Chimera_NPhi%FilesPerGrid == 0, "phi dimension must be divisible by files per grid");
    Chimera_NPhiPerFile = Chimera_NPhi/FilesPerGrid;
    const bool HasRadialBounds = H5Lexists(f,"/mesh/radial_index_bound",H5P_DEFAULT)>0;
-   const std::vector<double> RadialBounds = HasRadialBounds
-       ? Chimera_ReadDataset(f,"/mesh/radial_index_bound")
-       : std::vector<double>{1.,double(Chimera_NR)};
+   std::vector<double> RadialBounds;
+   if ( HasRadialBounds )
+   {
+      RadialBounds = Chimera_ReadDataset(f, "/mesh/radial_index_bound");
+   }
+   else
+   {
+      // Without explicit bounds, all stored radial entries are physical.
+      RadialBounds = {1.0, double(Chimera_NR)};
+   }
    Chimera_Require(RadialBounds.size()==2 && RadialBounds[0]>=1. &&
                     RadialBounds[1]<=double(Chimera_NR) && RadialBounds[1]>RadialBounds[0] &&
                     RadialBounds[0]==std::floor(RadialBounds[0]) &&
@@ -434,29 +508,36 @@ void Chimera_LoadNative( const char *BaseNameIn, const char *ProgenitorFileIn, c
       Chimera_BindingEnergy.push_back(Chimera_ChargeNumber[i]*7.2889705+(Chimera_MassNumber[i]-Chimera_ChargeNumber[i])*8.0713171-Chimera_MassExcess[i]);
    }
    // check every slab's mesh and time before using their implicit phi order.
-   for ( size_t grid = 0;grid<2;++grid) for (size_t block = 0;block<FilesPerGrid;++block )
+   for ( size_t grid = 0;grid<2;++grid)
    {
-      const std::string FileName = Chimera_GetFileName(grid, block);
-      const hid_t part = H5Fopen(FileName.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
-      Chimera_Require( part >= 0, "cannot open native CHIMERA file " + FileName );
-      Chimera_Require(Chimera_ReadDataset(part, "/mesh/array_dimensions") == dims &&
-      Chimera_ReadDataset(part, "/mesh/x_ef") == Chimera_RadiusEdge && Chimera_ReadDataset(part, "/mesh/y_ef") == Chimera_ThetaEdge &&
-      Chimera_ReadDataset(part, "/mesh/z_ef") == Chimera_PhiEdge, "native slabs have different meshes");
-      Chimera_Require((H5Lexists(part,"/mesh/radial_index_bound",H5P_DEFAULT)>0)==HasRadialBounds,
+      for (size_t block = 0;block<FilesPerGrid;++block )
+      {
+         const std::string FileName = Chimera_GetFileName(grid, block);
+         const hid_t part = H5Fopen(FileName.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+         Chimera_Require( part >= 0, "cannot open native CHIMERA file " + FileName );
+         Chimera_Require(Chimera_ReadDataset(part, "/mesh/array_dimensions") == dims &&
+         Chimera_ReadDataset(part, "/mesh/x_ef") == Chimera_RadiusEdge && Chimera_ReadDataset(part, "/mesh/y_ef") == Chimera_ThetaEdge &&
+         Chimera_ReadDataset(part, "/mesh/z_ef") == Chimera_PhiEdge, "native slabs have different meshes");
+         Chimera_Require((H5Lexists(part,"/mesh/radial_index_bound",H5P_DEFAULT)>0)==HasRadialBounds,
                        "native slabs disagree on radial bounds metadata");
-      if ( HasRadialBounds )
-         Chimera_Require(Chimera_ReadDataset(part,"/mesh/radial_index_bound")==RadialBounds,
+         if ( HasRadialBounds )
+         {
+            Chimera_Require(Chimera_ReadDataset(part,"/mesh/radial_index_bound")==RadialBounds,
                           "native slabs have different physical radial bounds");
-      Chimera_Require((H5Lexists(part,"/mesh/x_cf",H5P_DEFAULT)>0)==HasRadiusCenter,
+         }
+         Chimera_Require((H5Lexists(part,"/mesh/x_cf",H5P_DEFAULT)>0)==HasRadiusCenter,
                        "native slabs disagree on radial centers metadata");
-      if ( HasRadiusCenter )
-         Chimera_Require(Chimera_ReadDataset(part,"/mesh/x_cf")==Chimera_NativeRadiusCenter,
+         if ( HasRadiusCenter )
+         {
+            Chimera_Require(Chimera_ReadDataset(part,"/mesh/x_cf")==Chimera_NativeRadiusCenter,
                           "native slabs have different x_cf coordinates");
-      Chimera_Require(Chimera_ReadDataset(part, "/mesh/time") == times && Chimera_ReadDataset(part, "/mesh/t_bounce") == bounce,
-      "native slabs have different snapshot times");
-      Chimera_Require(Chimera_ReadDataset(part, "/abundance/a_nuc") == Chimera_MassNumber && Chimera_ReadDataset(part, "/abundance/z_nuc") == Chimera_ChargeNumber &&
-      Chimera_ReadDataset(part, "/abundance/m_ex_nuc") == Chimera_MassExcess, "native slabs have different nuclear metadata");
-      H5Fclose( part );
+         }
+         Chimera_Require(Chimera_ReadDataset(part, "/mesh/time") == times && Chimera_ReadDataset(part, "/mesh/t_bounce") == bounce,
+         "native slabs have different snapshot times");
+         Chimera_Require(Chimera_ReadDataset(part, "/abundance/a_nuc") == Chimera_MassNumber && Chimera_ReadDataset(part, "/abundance/z_nuc") == Chimera_ChargeNumber &&
+         Chimera_ReadDataset(part, "/abundance/m_ex_nuc") == Chimera_MassExcess, "native slabs have different nuclear metadata");
+         H5Fclose( part );
+      }
    }
    // combine native and progenitor isotope labels into the retained species list
    Chimera_ReadProgenitor(ProgenitorFile, SelectedSpecies, Chimera_NativeSpeciesNames);
@@ -464,21 +545,36 @@ void Chimera_LoadNative( const char *BaseNameIn, const char *ProgenitorFileIn, c
    for ( const auto& label : Chimera_NativeSpeciesNames )
    {
       auto it = std::find(Chimera_SpeciesNames.begin(), Chimera_SpeciesNames.end(), label);
-      Chimera_SpeciesMap.push_back(it == Chimera_SpeciesNames.end() ? -1 : int(it-Chimera_SpeciesNames.begin()));
+      if ( it == Chimera_SpeciesNames.end() )
+      {
+         Chimera_SpeciesMap.push_back(-1); // Omitted isotope contributes to aux.
+      }
+      else
+      {
+         Chimera_SpeciesMap.push_back(int(it-Chimera_SpeciesNames.begin()));
+      }
    }
    H5Fclose( f );
    // dataset-shape checks retain chimera_nr (stored size). mapping axes exclude
    // nonphysical padding; native hyperslabs add the physical lower-bound offset.
    Chimera_RadiusEdge = std::vector<double>(Chimera_RadiusEdge.begin()+Chimera_RadialOffset,
                                             Chimera_RadiusEdge.begin()+PhysicalEnd+1);
-   for ( size_t i = 0;i+1<Chimera_RadiusEdge.size();++i) Chimera_RadiusVolumeCenter.push_back((Chimera_RadiusEdge[i]*Chimera_RadiusEdge[i]*Chimera_RadiusEdge[i]+Chimera_RadiusEdge[i+1]*Chimera_RadiusEdge[i+1]*Chimera_RadiusEdge[i+1])/6. );
-   for ( size_t i = 0;i+1<Chimera_ThetaEdge.size();++i) Chimera_ThetaVolumeCenter.push_back(1.-0.5*(std::cos(Chimera_ThetaEdge[i])+std::cos(Chimera_ThetaEdge[i+1])) );
-   for ( size_t i = 0;i+1<Chimera_PhiEdge.size();++i) Chimera_PhiCenter.push_back(0.5*(Chimera_PhiEdge[i]+Chimera_PhiEdge[i+1]) );
+   for ( size_t i = 0;i+1<Chimera_RadiusEdge.size();++i)
+   {
+      Chimera_RadiusVolumeCenter.push_back((Chimera_RadiusEdge[i]*Chimera_RadiusEdge[i]*Chimera_RadiusEdge[i]+Chimera_RadiusEdge[i+1]*Chimera_RadiusEdge[i+1]*Chimera_RadiusEdge[i+1])/6. );
+   }
+   for ( size_t i = 0;i+1<Chimera_ThetaEdge.size();++i)
+   {
+      Chimera_ThetaVolumeCenter.push_back(1.-0.5*(std::cos(Chimera_ThetaEdge[i])+std::cos(Chimera_ThetaEdge[i+1])) );
+   }
+   for ( size_t i = 0;i+1<Chimera_PhiEdge.size();++i)
+   {
+      Chimera_PhiCenter.push_back(0.5*(Chimera_PhiEdge[i]+Chimera_PhiEdge[i+1]) );
+   }
    Chimera_CheckAxis(Chimera_RadiusVolumeCenter);
    Chimera_CheckAxis(Chimera_ThetaVolumeCenter);
    Chimera_CheckAxis(Chimera_PhiCenter);
 }
-
 
 // return a requested tile of retained source primitives from native or prepared input
 // check retained-axis bounds and increment the source-read counter
@@ -493,7 +589,9 @@ std::vector<double> Chimera_ReadStateTile( const size_t GridID, const size_t Phi
                     "source read extends outside retained physical mapping axes");
    ++Chimera_SourceReadCount;
    if ( Chimera_UseNative )
+   {
       return Chimera_ReadTile( GridID, PhiIdx, ThetaIdx, RadiusIdx, NPhiRead, NThetaRead, NRRead );
+   }
 
    std::vector<double> StateTile( NPhiRead*NThetaRead*NRRead*Chimera_NVar );
    const hsize_t Offset[5] = { GridID, PhiIdx, ThetaIdx, RadiusIdx, 0 };

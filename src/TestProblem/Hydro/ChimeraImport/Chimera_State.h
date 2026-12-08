@@ -54,9 +54,11 @@ void Chimera_Spherical2Cartesian( double Theta, double Phi, double VelR, double 
                                   double VelPhi, bool IsYang, double VelCartesian[] );
 void Chimera_Radial2Cartesian( double VelR, const double RadialUnit[], double VelCartesian[] );
 
-// sample a cartesian location in cm and return cgs primitives
-std::vector<double> Chimera_Sample( double x, double y, double z, double JoinStart_cm, double JoinEnd_cm,
-                                    bool ExtendInner, bool WindExterior );
+// Map a GAMER cell position, using patch-centre core selection and cell-radius exterior selection.
+std::vector<double> MapInitialState( double x, double y, double z, int lv,
+   double CoreRadius, double CoreDensity, double CorePressure, size_t ArgonSlot,
+   double JoinStart, double JoinEnd, bool ExtendInner, bool WindExterior,
+   bool &InCore, bool &InCSM );
 
 // manage immutable source storage before and after threaded sampling
 size_t Chimera_SourceSizeBytes();

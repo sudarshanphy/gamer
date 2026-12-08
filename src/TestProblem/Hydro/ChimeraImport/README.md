@@ -11,10 +11,17 @@ core replaces the imported material inside the cutout.
 | --- | --- |
 | [ReadChimera.cpp](ReadChimera.cpp) | CHIMERA HDF5 reading, nuclear metadata, native abundance reduction, source-file handling, and the prepared-file reader. |
 | [ReadProgenitor.cpp](ReadProgenitor.cpp) | Progenitor text reading, isotope identification, mass/Ye adjustment, SumY, and radial coordinates. |
-| [MapInitialState.cpp](MapInitialState.cpp) | CHIMERA and progenitor interpolation, the bridge, CSM profiles, and resident source storage. |
+| [MapInitialState.cpp](MapInitialState.cpp) | Core/CHIMERA/transition/progenitor/CSM selection, interpolation, and resident source storage. |
 | [Convert_Chimera.cpp](Convert_Chimera.cpp) | Velocity rotations and the imported specific-energy reference. |
-| [Init_TestProb_Hydro_ChimeraImport.cpp](Init_TestProb_Hydro_ChimeraImport.cpp) | Input parameters, GAMER fields, core replacement, EOS calls, cutout mass, and callbacks. |
+| [Init_TestProb_Hydro_ChimeraImport.cpp](Init_TestProb_Hydro_ChimeraImport.cpp) | Input parameters, conserved-field assignment, EOS calls, cutout mass, and GAMER callbacks. |
 | [Chimera_State.h](Chimera_State.h) | Shared imported-state layout and function declarations. |
+
+To follow the code, start at `MapInitialState()`: it shows the core and the
+CHIMERA/transition/progenitor/CSM branches in order. Then follow `SetGridIC()`
+for unit conversion and EOS calls. The two reader files only load source data;
+`Convert_Chimera.cpp` only contains the numerical conversions. Control blocks
+use braces even for one statement, and longer loops are written out rather
+than chained on one line.
 
 ## Input and initialization
 
@@ -38,6 +45,40 @@ resident data without further HDF5 reads.
 samples the source for each cell, applies the core replacement where needed,
 and fills GAMER's conserved variables. The source storage is released after
 initialization and the initial Poisson solve.
+
+The cell initialization is kept in four steps:
+
+```text
+MapInitialState()       choose the region and return cgs primitives
+SetConservedFields()    fill density, momentum, composition and the cutout flag
+GetInternalEnergy()    apply the core/stellar/CSM energy policy
+Hydro_ConEint2Etot()    add kinetic energy
+```
+
+`MapInitialState()` lives in `MapInitialState.cpp`. It uses the patch centre
+for the core test, so the whole patch keeps the same cutout flag. Outside the
+core, the same function selects CHIMERA, the transition, the progenitor or CSM
+with explicit `if/else` branches. The core assignments, transition weights and
+CSM scaling are written in those branches so they can be followed in one place.
+Every `if`, `else`, and loop in the edited C++ files uses braces, including
+single-statement bodies. The main region branches have closing comments.
+The existing cutout signs are preserved: `+1` in the core and `-1` outside.
+`Flag_CutoutBoundary()` tests for opposite signs across the six cell faces,
+using zero as the separator. It requests refinement on either side of that
+interface. The comments identify the current fluid buffer, the patch's sibling
+and parent links, and the fine-to-coarse index conversion. This refinement
+criterion does not itself impose the diode BC.
+
+The progenitor reader follows the file order: open, read the header, choose
+species, read complete rows, and build shell-centre radii. The full-network Ye
+adjustment still happens before species reduction and SumY calculation.
+Interpolation is a separate mapping step, not part of reading each row.
+
+Both source profiles stay in RAM while the initial grid and cutout mass are
+being constructed. `Init_User_AfterPoisson()` then releases the CHIMERA and
+progenitor buffers and closes their source files. The Helmholtz table is
+separate: it remains in memory until EOS shutdown because hydro continues to
+use it during evolution.
 
 `Chimera_BaseName` selects native input. The optional `Chimera_File` setting
 selects a prepared HDF5 file instead; the current prepared format lacks SumY
@@ -65,7 +106,7 @@ endpoint. Transverse velocity is zero. Species, Ye, and SumY come from the
 progenitor at the requested radius.
 
 The bridge is spherical; the CHIMERA region inside it keeps its angular
-structure. `Chimera_Sample()` selects the regions: CHIMERA through the inner
+structure. `MapInitialState()` selects the regions: CHIMERA through the inner
 join radius, the native bridge through the outer join radius, and progenitor
 beyond it. The last progenitor row is a separate boundary from the bridge
 endpoint.
@@ -154,8 +195,8 @@ copy the arrays directly.
 ## CSM and EOS
 
 CSM is enabled with `Chimera_WindExterior=1`. For a cell beyond the last valid
-progenitor outer edge, `Chimera_SampleProgenitor()` copies the complete surface
-state and calls `Chimera_ApplyCSM()`:
+progenitor outer edge, the CSM branch in `MapInitialState()` copies the complete
+surface state and applies:
 
 ```text
 rho(r) = rho_surface * (R_surface/r)^2
@@ -198,6 +239,15 @@ conversion, registered by `EoS_SetCPUFunc_Helmholtz()`. It reads
 `10 <= T <= 1e11` K and `1e-18 <= rho*Ye <= 1e9` g/cm^3.
 `Chimera_UseTempGuess` controls use of the mapped temperature as the starting
 guess for Helmholtz pressure inversion.
+
+The EOS helpers keep pressure inversion separate from temperature input.
+`GetInternalEnergyFromPressure()` passes density and pressure in code units,
+conservative composition fields, and an optional temperature guess in Kelvin.
+The guess only starts the Helmholtz iteration; the solver still matches the
+specified pressure. The core has no mapped temperature guess. For CSM and
+stellar temperature mode, `GetInternalEnergyFromTemperature()` first evaluates
+pressure from `(rho,T)` and then recovers internal energy. The selected stellar
+energy mode does not override the CSM temperature policy.
 
 ## Units and energy
 
@@ -250,7 +300,11 @@ by `Chimera_ConvertSpecificEnergy()`.
 | `Chimera_IsSpeciesName()` | Distinguish isotope labels from other columns. |
 | `Chimera_GetProgenitorSpecies()` | Resolve the full isotope list and its mass and charge numbers. |
 | `Chimera_RenormalizeProgenitorYe()` | Adjust the full composition to the supplied Ye and normalize its mass. |
-| `Chimera_ReadProgenitor()` | Read radial records, adjust species, obtain SumY, retain selected fields, and construct radii. |
+| `Chimera_ReadProgenitorHeader()` | Read variable labels and locate primitive columns. |
+| `Chimera_SelectProgenitorSpecies()` | Choose the retained isotope list. |
+| `Chimera_ReadProgenitorRow()` | Read one complete row and check its values and radius. |
+| `Chimera_SetProgenitorState()` | Apply Ye adjustment, calculate SumY and retain the selected fields. |
+| `Chimera_ReadProgenitor()` | Open the file, call the reading helpers, store rows and build shell centres. |
 | `Chimera_LoadProgenitor()` | Load a radial-only model after clearing the previous source. |
 
 ### MapInitialState.cpp
@@ -262,12 +316,10 @@ by `Chimera_ConvertSpecificEnergy()`.
 | `Chimera_GetCell()` | Access one resident CHIMERA cell. |
 | `Chimera_NormalizeMassFractions()` | Normalize interpolated species and aux. |
 | `Chimera_SampleChimera()` | Choose Yin/Yang ownership, interpolate the snapshot, and rotate velocity. |
-| `Chimera_SampleProgenitor()` | Interpolate the radial profile or obtain the surface state for CSM. |
-| `Chimera_ApplyCSM()` | Apply the exterior density, temperature, pressure, and velocity profiles. |
+| `Chimera_SampleProgenitor()` | Interpolate the radial profile inside the stellar surface. |
 | `Chimera_ConfigureFlashXMapping()` | Set bridge endpoints and retain the required CHIMERA cells. |
 | `Chimera_PrepareFlashXBridge()` | Cache the fixed Yin reference state. |
-| `Chimera_SampleFlashXBridge()` | Interpolate bridge thermodynamics and velocity, using local progenitor composition. |
-| `Chimera_Sample()` | Select the source region and return the mapped primitive state. |
+| `MapInitialState()` | Calculate the position, assign the core or select the source region, apply its interpolation/scaling, and check the resulting state. |
 | `Chimera_SourceSizeBytes()` | Calculate reduced-source storage per MPI rank. |
 | `Chimera_SourceIsResident()` | Check whether source sampling can use resident data. |
 | `Chimera_PreloadSource()` | Read reduced slabs and broadcast them in MPI runs. |
@@ -290,11 +342,15 @@ by `Chimera_ConvertSpecificEnergy()`.
 | `SetParameter()` | Load inputs, configure the bridge and core, and preload the source. |
 | `AddNewField()` | Register species, Ye, SumY, and Cutout fields. |
 | `Flag_CutoutBoundary()` | Mark cells around the cutout interface for refinement. |
-| `SetGridIC()` | Fill conserved GAMER variables and apply the appropriate EOS path. |
-| `Init_User_AfterPoisson()` | Report initialization timing and release resident mapping storage. |
+| `SetConservedFields()` | Convert cgs primitives to code-unit fields, including the signed cutout flag. |
+| `GetInternalEnergyFromPressure()` | Invert the EOS at fixed density, pressure and composition, optionally seeding Helmholtz with temperature. |
+| `GetInternalEnergyFromTemperature()` | Use mapped density and temperature to obtain pressure and internal energy. |
+| `GetInternalEnergy()` | Select the core, stellar energy mode or CSM temperature policy. |
+| `SetGridIC()` | Call mapping, field assignment and energy conversion for one cell/subcell. |
+| `Init_User_AfterPoisson()` | Report timings, then release all imported source buffers and close source files. |
 | `End_ChimeraImport()` | Final source cleanup. |
 | `Output_HDF5_UserPara()` | Save physical source times and excised mass. |
-| `Init_CutoutMass()` | Integrate original source mass over cutout cells on leaf patches. |
+| `Init_CutoutMass()` | Integrate original source mass over cutout cells on leaf patches, calling `MapInitialState()` with core replacement disabled (`CoreRadius=0`). |
 | `UpdateCutoutGravityParameters()` | Update the center, central mass factor, and softening for external gravity. |
 | `InitializeCutoutAcceleration()` | Select GAMER's point-mass acceleration routines. |
 | `Init_TestProb_Hydro_ChimeraImport()` | Register the problem's initialization, output, EOS, and gravity callbacks. |
