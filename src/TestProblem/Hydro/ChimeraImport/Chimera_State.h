@@ -1,7 +1,11 @@
 #ifndef CHIMERA_STATE_H
 #define CHIMERA_STATE_H
 
-// Flat source-state layout shared by the reader, mapper and initializer.
+#include <cstddef>
+#include <string>
+#include <vector>
+
+// flat source-state layout shared by the reader, mapper and initializer.
 enum
 {
    CHIM_DENS = 0,
@@ -12,22 +16,56 @@ enum
    CHIM_VELY,
    CHIM_VELZ,
    CHIM_YE,
-#if !defined CHIMERA_IMPORT_STANDALONE && ( EOS == EOS_USER || ( defined EOS_HELMHOLTZ && EOS == EOS_HELMHOLTZ ) )
+#if ( EOS == EOS_USER || ( defined EOS_HELMHOLTZ && EOS == EOS_HELMHOLTZ ) )
    CHIM_SUMY,
 #endif
    CHIM_SPECIES_BEGIN
 };
 
-// Source storage is populated serially, then read without mutation by mapping threads.
-#include <cstddef>
+// share source metadata between readers, mapping and gamer initialization
+extern size_t Chimera_NVar, Chimera_RadialOffset;
+extern double Chimera_SourceTime, Chimera_BounceTime;
+extern std::vector<std::string> Chimera_SpeciesNames;
+extern std::vector<double> Chimera_NativeRadiusCenter;
+extern std::vector<double> Chimera_RadiusEdge, Chimera_ThetaEdge, Chimera_PhiEdge;
+extern std::vector<double> Chimera_RadiusVolumeCenter, Chimera_ThetaVolumeCenter, Chimera_PhiCenter;
+extern std::vector<double> Chimera_ProgenitorRadiusCenter, Chimera_ProgenitorRadiusEdge, Chimera_ProgenitorState;
+
+// validate source data and share isotope and composition helpers between readers
+void Chimera_Require( bool Condition, const std::string& Message );
+void Chimera_CheckAxis( const std::vector<double>& a );
+const std::vector<std::string>& Chimera_GetElementNames();
+void Chimera_CompleteMassFractions( double* x, size_t count );
+
+// load native or prepared snapshots and radial progenitor profiles
+void Chimera_LoadNative( const char *BaseNameIn, const char *ProgenitorFileIn,
+                         size_t FilesPerGrid, const char *SelectedSpeciesIn );
+void Chimera_LoadPrepared( const char *FileNameIn );
+void Chimera_LoadProgenitor( const char *FileName, const char *SelectedSpecies );
+void Chimera_ReadProgenitor( const std::string& FileName, const std::string& SelectedSpecies,
+                             const std::vector<std::string>& NativeSpeciesNames );
+std::vector<double> Chimera_ReadStateTile( size_t GridID, size_t PhiIdx, size_t ThetaIdx, size_t RadiusIdx,
+                                          size_t NPhiRead, size_t NThetaRead, size_t NRRead );
+void Chimera_FreeSource();
+
+// convert imported specific energy and spherical velocity components
+double Chimera_ConvertSpecificEnergy( double EintNative, double BindingPerBaryon, double Ye );
+void Chimera_Spherical2Cartesian( double Theta, double Phi, double VelR, double VelTheta,
+                                  double VelPhi, bool IsYang, double VelCartesian[] );
+void Chimera_Radial2Cartesian( double VelR, const double RadialUnit[], double VelCartesian[] );
+
+// sample a cartesian location in cm and return cgs primitives
+std::vector<double> Chimera_Sample( double x, double y, double z, double JoinStart_cm, double JoinEnd_cm,
+                                    bool ExtendInner, bool WindExterior );
+
+// manage immutable source storage before and after threaded sampling
 size_t Chimera_SourceSizeBytes();
 size_t Chimera_PreloadSource( double MaxGiB );
 bool Chimera_SourceIsResident();
 void Chimera_FreeMappingData();
 size_t Chimera_GetSourceReadCount();
-// D9.6 3D Flash-X source cutoff and field-specific bridge. Configure before preload;
-// prepare the immutable reference state after preload and before mapping threads.
+// calculate the flash-x bridge endpoints and cache its fixed yin reference state
 void Chimera_ConfigureFlashXMapping( double &JoinStart_cm, double &JoinEnd_cm );
 void Chimera_PrepareFlashXBridge();
 
-#endif // CHIMERA_STATE_H
+#endif // chimera_state_h

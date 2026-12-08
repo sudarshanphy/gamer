@@ -1,38 +1,25 @@
-#ifndef CHIMERA_IMPORT_STANDALONE
 #include "GAMER.h"
-#endif
 
-#if defined CHIMERA_IMPORT_STANDALONE || ( MODEL == HYDRO && defined SUPPORT_HDF5 )
+#if ( MODEL == HYDRO && defined SUPPORT_HDF5 )
+#include "Chimera_State.h"
 #include <cmath>
 
-//-------------------------------------------------------------------------------------------------------
-// Function    :  Chimera_ConvertSpecificEnergy
-// Description :  Translate native CHIMERA specific energy to the supplied Flash-X reader's reference
-// Note        :  This does not establish compatibility with a particular GAMER nuclear EOS table.
-// Parameter   :  EintNative        : native e_int [erg/g]
-//                BindingPerBaryon : positive composition-weighted binding [MeV/baryon]
-//                Ye               : electron fraction
-// Return      :  Converted specific energy [erg/g]
-//-------------------------------------------------------------------------------------------------------
+// return specific internal energy in erg per gram using the supplied flash-x energy reference
+// include nuclear binding relative to 8.9 mev per baryon and the electron-fraction rest-mass correction
 double Chimera_ConvertSpecificEnergy( const double EintNative, const double BindingPerBaryon, const double Ye )
 {
+   // convert binding energy from mev per baryon to erg per gram
    const double MeVPerBaryon2CGS = 1.602176634e-6*6.02214076e23;
+   // calculate the neutron-proton-electron rest-mass correction per gram
    const double RestMassYe = (1.674927471e-24-1.67262192369e-24-9.1093837015e-28)*
                             2.99792458e10*2.99792458e10*6.02214076e23;
+   // shift the binding reference by 8.9 mev per baryon and add the electron-fraction correction
    return EintNative + ( (BindingPerBaryon-8.9)*MeVPerBaryon2CGS + RestMassYe*Ye );
 }
 
 
-//-------------------------------------------------------------------------------------------------------
-// Function    :  Chimera_Spherical2Cartesian
-// Description :  Convert physical local spherical velocity into global Cartesian velocity
-// Note        :  Yang uses (x',y',z')=(-x,z,y), whose rotation is its own inverse.
-// Parameter   :  Theta/Phi          : local patch angles [radian]
-//                VelR/VelTheta/VelPhi : physical spherical velocity components [cm/s]
-//                IsYang             : true for the Yang patch
-//                VelCartesian       : output global Cartesian velocity [cm/s]
-// Return      :  VelCartesian[]
-//-------------------------------------------------------------------------------------------------------
+// rotate physical radial, polar and azimuthal velocities into global cartesian components
+// apply the yang-to-global rotation when the source belongs to the yang patch
 void Chimera_Spherical2Cartesian( const double Theta, const double Phi, const double VelR,
                                   const double VelTheta, const double VelPhi, const bool IsYang,
                                   double VelCartesian[] )
@@ -57,17 +44,10 @@ void Chimera_Spherical2Cartesian( const double Theta, const double Phi, const do
 }
 
 
-//-------------------------------------------------------------------------------------------------------
-// Function    :  Chimera_Radial2Cartesian
-// Description :  Convert a spherically symmetric progenitor's radial velocity to Cartesian components
-// Parameter   :  VelR          : radial velocity [cm/s]
-//                RadialUnit    : global radial unit vector
-//                VelCartesian  : output Cartesian velocity [cm/s]
-// Return      :  VelCartesian[]
-//-------------------------------------------------------------------------------------------------------
+// multiply a radial speed by the global radial unit vector to obtain cartesian velocity
 void Chimera_Radial2Cartesian( const double VelR, const double RadialUnit[], double VelCartesian[] )
 {
    for ( int d=0; d<3; d++ )    VelCartesian[d] = VelR*RadialUnit[d];
 }
 
-#endif // standalone conversions or HYDRO + HDF5
+#endif // hydro + hdf5

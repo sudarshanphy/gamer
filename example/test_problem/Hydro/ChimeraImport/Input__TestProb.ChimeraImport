@@ -4,9 +4,8 @@ Chimera_Progenitor           IC/d96xn160.txt          # outer radial profile
 Chimera_FilesPerGrid         18                       # number of files in each Yin/Yang grid
 Chimera_Species              ni56,ni60,fe56,co56,h1,he4,c12,o16,si28,ar40
 
-# join radii (cm)
-Chimera_JoinStart            -1.0                     # -1 uses the native outer radius
-Chimera_JoinEnd              -1.0                     # -1 makes a sharp join at JoinStart
+# csm outside the last valid progenitor edge
+Chimera_WindExterior        1                        # surface rho, temp, pres times (r_surface/r)^2; zero velocity
 
 # thermal initialization
 Chimera_EnergyMode           1                        # use density and pressure with Helmholtz

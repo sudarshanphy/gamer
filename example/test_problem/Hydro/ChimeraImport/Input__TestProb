@@ -4,6 +4,9 @@ Chimera_Progenitor           IC/d96xn160.txt          # outer radial profile
 Chimera_FilesPerGrid         18                       # number of files in each Yin/Yang grid
 Chimera_Species              ni56,ni60,fe56,co56,h1,he4,c12,o16,si28,ar40
 
+# csm outside the last valid progenitor edge
+Chimera_WindExterior        1                        # surface rho, temp, pres times (r_surface/r)^2; zero velocity
+
 # thermal initialization
 Chimera_EnergyMode           1                        # use density and pressure with Helmholtz
 
