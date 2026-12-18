@@ -269,14 +269,14 @@ void Chimera_PrepareFlashXBridge()
 // Parameter   :  x/y/z : GAMER code-unit position; lv : refinement level
 //                CoreRadius/CoreDensity/CorePressure and JoinStart/JoinEnd : cgs units
 //                ArgonSlot : Ar40 entry in the retained species list
-//                ExtendInner/WindExterior : inner/exterior sampling policies
+//                ExtendInner/CSMExterior : inner/exterior sampling policies
 //                InCore/InCSM : returned flags used to select the EOS initialization policy
 // Return      :  Primitive State in cgs units; velocities are Cartesian and species are fractions
 // Note        :  CoreRadius=0 disables core replacement when integrating original source mass.
 //-------------------------------------------------------------------------------------------------------
 std::vector<double> MapInitialState( const double x, const double y, const double z, const int lv,
    const double CoreRadius, const double CoreDensity, const double CorePressure, const size_t ArgonSlot,
-   const double JoinStart, const double JoinEnd, const bool ExtendInner, const bool WindExterior,
+   const double JoinStart, const double JoinEnd, const bool ExtendInner, const bool CSMExterior,
    bool &InCore, bool &InCSM )
 {
    // 1. Find the patch-centre radius for the whole-patch cutout rule.
@@ -401,7 +401,7 @@ std::vector<double> MapInitialState( const double x, const double y, const doubl
    {
       // CSM: copy the last complete progenitor row, then apply its r^-2 exterior.
       // The EOS uses the resulting rho and T; velocities are zero.
-      Chimera_Require( WindExterior, "outside star: enable r^-2 exterior or enlarge profile" );
+      Chimera_Require( CSMExterior, "outside star: enable r^-2 exterior or enlarge profile" );
       InCSM = true;
       const double Factor = std::pow(SurfaceRadius/Radius_cm, 2.0);
       const size_t SurfaceOffset = Chimera_ProgenitorState.size()-Chimera_NVar;

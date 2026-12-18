@@ -49,5 +49,6 @@ OPT__REUSE_MEMORY    1    # (0=off, 1=on, 2=aggressive); 1 frees old patch memor
 OPT__MEMORY_POOL     0    # (0=off, 1=on); disable patch-memory preallocation
 
 # diagnostic checks
+OPT__RECORD_USER             1    # write Record__CutoutMass each base-level step
 OPT__CK_FINITE               0    # disable the slow finite-value scan and its per-cell EOS calculations
 OPT__CK_NORMALIZE_PASSIVE    1    # retain the species-normalization check

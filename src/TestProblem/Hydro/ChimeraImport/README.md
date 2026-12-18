@@ -5,6 +5,40 @@ region, join it to the radial progenitor, and extend the surface into the CSM.
 The native mapping follows the Flash-X D9.6 prescription. The uniform inner
 core replaces the imported material inside the cutout.
 
+## Build locally on Ubuntu
+
+Install the compilers and development libraries for the CPU build with MPI.
+
+```sh
+sudo apt install build-essential gfortran python3 openmpi-bin libopenmpi-dev \
+    libhdf5-dev libfftw3-dev libfftw3-mpi-dev
+```
+
+The build script uses `configs/local_gnu.config`. On x86-64 Ubuntu with
+system libraries, use these settings in that file.
+
+```text
+MPI_PATH /usr
+FFTW3_PATH /usr
+HDF5_PATH /usr/lib/x86_64-linux-gnu/hdf5/serial
+CXX g++
+CXX_MPI mpicxx
+CXXFLAG -O3
+OPENMPFLAG -fopenmp
+```
+
+From the GAMER repository root, run the build script from `src` and compile.
+
+```sh
+cd src
+mkdir -p Object
+sh ../example/test_problem/Hydro/ChimeraImport/generate_make.sh --machine=local_gnu
+make -j4
+```
+
+The script selects CPU MPI/OpenMP, the Helmholtz user EOS, gravity, HDF5, and
+14 passive fields. A successful build copies the executable to `bin/gamer`.
+
 ## Files and their functionality
 
 | File | Contents |
@@ -14,6 +48,7 @@ core replaces the imported material inside the cutout.
 | [MapInitialState.cpp](MapInitialState.cpp) | Core/CHIMERA/transition/progenitor/CSM selection, interpolation, and resident source storage. |
 | [Convert_Chimera.cpp](Convert_Chimera.cpp) | Velocity rotations and the imported specific-energy reference. |
 | [Init_TestProb_Hydro_ChimeraImport.cpp](Init_TestProb_Hydro_ChimeraImport.cpp) | Input parameters, conserved-field assignment, EOS calls, cutout mass, and GAMER callbacks. |
+| [Record_ChimeraImport.cpp](Record_ChimeraImport.cpp) | Text history of net accretion, PNS cooling, and the gravitating PNS mass. |
 | [Chimera_State.h](Chimera_State.h) | Shared imported-state layout and function declarations. |
 
 To follow the code, start at `MapInitialState()`: it shows the core and the
@@ -25,15 +60,17 @@ than chained on one line.
 
 ## Input and initialization
 
-The main settings are in `Input__TestProb`:
+Set the main runtime options in `Input__TestProb`.
 
 ```text
 Chimera_BaseName       IC/chimera/chimera_02560_grid
 Chimera_Progenitor     IC/d96xn160.txt
 Chimera_FilesPerGrid   18
 Chimera_Species        ni56,ni60,fe56,co56,h1,he4,c12,o16,si28,ar40
-Chimera_WindExterior   1
+Chimera_CSMExterior    1
 Chimera_EnergyMode     1
+Chimera_PNSCool        0
+Chimera_PNSCoolTime    3.0
 ```
 
 `SetParameter()` reads these settings, loads the snapshot and progenitor,
@@ -79,6 +116,19 @@ being constructed. `Init_User_AfterPoisson()` then releases the CHIMERA and
 progenitor buffers and closes their source files. The Helmholtz table is
 separate: it remains in memory until EOS shutdown because hydro continues to
 use it during evolution.
+
+Set `Chimera_PNSCool=1` to enable exponential cooling on a fresh import with
+`OPT__EXT_ACC=1`. `Chimera_PNSCoolTime` is the cooling timescale in seconds.
+At the end of each base-level step, `ApplyPNSCooling()` uses the PNS mass at
+the start of the step to set the cooling rate. The next step's point-mass
+gravity uses the current cutout mass minus the accumulated cooling loss.
+
+With `OPT__RECORD_USER=1` in `Input__Parameter`, rank zero appends a row to
+`Record__CutoutMass` in the output directory after initialization and after
+each base-level step. The file records step, time in seconds, per-step and
+cumulative net accretion, and the cutout mass before cooling. `CooledStep_g`
+and `CooledSinceStart_g` give the cooling losses, and `PNSGravitatingMass_g`
+gives the mass used for gravity. All mass columns are in grams.
 
 `Chimera_BaseName` selects native input. The optional `Chimera_File` setting
 selects a prepared HDF5 file instead; the current prepared format lacks SumY
@@ -194,9 +244,9 @@ copy the arrays directly.
 
 ## CSM and EOS
 
-CSM is enabled with `Chimera_WindExterior=1`. For a cell beyond the last valid
-progenitor outer edge, the CSM branch in `MapInitialState()` copies the complete
-surface state and applies:
+Set `Chimera_CSMExterior=1` to enable the CSM. For a cell beyond the last valid
+progenitor outer edge, `MapInitialState()` copies the complete surface state
+and applies the following scaling.
 
 ```text
 rho(r) = rho_surface * (R_surface/r)^2

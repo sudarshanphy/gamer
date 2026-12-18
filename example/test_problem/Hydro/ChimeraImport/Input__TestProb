@@ -5,7 +5,7 @@ Chimera_FilesPerGrid         18                       # number of files in each 
 Chimera_Species              ni56,ni60,fe56,co56,h1,he4,c12,o16,si28,ar40
 
 # csm outside the last valid progenitor edge
-Chimera_WindExterior        1                        # surface rho, temp, pres times (r_surface/r)^2; zero velocity
+Chimera_CSMExterior        1                        # surface rho, temp, pres times (r_surface/r)^2; zero velocity
 
 # thermal initialization
 Chimera_EnergyMode           1                        # use density and pressure with Helmholtz
@@ -13,4 +13,8 @@ Chimera_EnergyMode           1                        # use density and pressure
 # uniform core (cgs)
 Chimera_CoreRadius           5.0e7                    # 500 km patch-center cutoff
 Chimera_CoreDensity          1.0e-8                    # g/cm^3
-Chimera_CorePressure         1.0e26                   # dyn/cm^2
+Chimera_CorePressure         1.0e16                   # dyn/cm^2
+
+# exponential PNS cooling
+Chimera_PNSCool             0                        # 1 enables cooling mass loss
+Chimera_PNSCoolTime         3.0                      # cooling timescale [s]

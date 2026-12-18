@@ -39,5 +39,6 @@ OPT__OUTPUT_PRES             1
 OPT__OUTPUT_TEMP             1
 
 # check the initialized cells
+OPT__RECORD_USER             1    # write Record__CutoutMass each base-level step
 OPT__CK_FINITE               1
 OPT__CK_NORMALIZE_PASSIVE    1

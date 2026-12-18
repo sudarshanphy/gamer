@@ -31,7 +31,11 @@ static double Chimera_CoreRadius;                             // uniform core ra
 static double Chimera_CoreDensity;                            // uniform core density [g/cm^3]
 static double Chimera_CorePressure;                           // uniform core pressure [dyn/cm^2]
 static size_t Chimera_ArgonSlot;
-static double Chimera_CutoutMass = 0.0;                       // excised mass in gamer code units
+static double Chimera_CutoutMass = 0.0;                       // excised mass plus net accretion [code units]
+static bool Chimera_PNSCool;                                 // enable exponential cooling
+static double Chimera_PNSCoolTime;                           // cooling timescale [s]
+static double Chimera_PNSCooledMass = 0.0;                    // cumulative cooling loss [code units]
+static double Chimera_PNSMassAtStepStart = 0.0;               // PNS mass before the step's accretion [code units]
 static FieldIdx_t Idx_Cutout = Idx_Undefined;
 static int Chimera_EnergyMode;                                // 1: pressure, 2: imported energy, 3: temperature
 static bool Chimera_UseTempGuess;                             // seed non-core helmholtz initialization from mapped t
@@ -43,7 +47,7 @@ static size_t Chimera_ReadsAtMappingStart = 0;
 static std::chrono::steady_clock::time_point Chimera_MappingStart;
 static int Chimera_FilesPerGrid;                              // numbered files in each native patch
 static bool Chimera_ExtendInner;                              // extend the first native cell inward
-static bool Chimera_WindExterior;                             // allow the supplied r^-2 exterior
+static bool Chimera_CSMExterior;                              // allow the supplied r^-2 exterior
 static std::vector<FieldIdx_t> Chimera_SpeciesIdx;            // conserved rho*x field indices
 static FieldIdx_t Chimera_YeIdx = Idx_Undefined;              // conserved rho*ye field index
 #if ( EOS == EOS_USER )
@@ -83,10 +87,6 @@ static void Validate()
    {
       Aux_Error( ERROR_INFO, "Disable user source terms for the initial mapping test !!\n" );
    }
-   if ( OPT__RESET_FLUID )
-   {
-      Aux_Error( ERROR_INFO, "Disable OPT__RESET_FLUID for this EOS !!\n" );
-   }
 
    static_assert( NCOMP_TOTAL+NDERIVE+2 < 8*sizeof(long), "Too many fields for GAMER field masks" );
 #  endif // hydro + hdf5
@@ -119,11 +119,13 @@ static void LoadInputTestProb( const LoadParaMode_t load_mode, ReadPara_t *ReadP
    LOAD_PARA( load_mode, "Chimera_CoreRadius",   &Chimera_CoreRadius,   0.0,    0.0,         NoMax_double );
    LOAD_PARA( load_mode, "Chimera_CoreDensity",  &Chimera_CoreDensity,  1.0e8,  0.0,         NoMax_double );
    LOAD_PARA( load_mode, "Chimera_CorePressure", &Chimera_CorePressure, 1.0e26, 0.0,         NoMax_double );
+   LOAD_PARA( load_mode, "Chimera_PNSCool",      &Chimera_PNSCool,      false,  Useless_bool, Useless_bool );
+   LOAD_PARA( load_mode, "Chimera_PNSCoolTime",  &Chimera_PNSCoolTime,  3.0,    0.0,          NoMax_double );
    LOAD_PARA( load_mode, "Chimera_EnergyMode",   &Chimera_EnergyMode,   1,      1,           3 );
    LOAD_PARA( load_mode, "Chimera_UseTempGuess", &Chimera_UseTempGuess, true,   Useless_bool, Useless_bool );
    LOAD_PARA( load_mode, "Chimera_Profile",      &Chimera_Profile,      false,  Useless_bool, Useless_bool );
    LOAD_PARA( load_mode, "Chimera_ExtendInner",  &Chimera_ExtendInner,  false,  Useless_bool, Useless_bool );
-   LOAD_PARA( load_mode, "Chimera_WindExterior", &Chimera_WindExterior, false,  Useless_bool, Useless_bool );
+   LOAD_PARA( load_mode, "Chimera_CSMExterior", &Chimera_CSMExterior, false,  Useless_bool, Useless_bool );
    // derived radii are output metadata, not runtime input parameters.
    if ( load_mode == LOAD_HDF5_OUTPUT )
    {
@@ -145,6 +147,22 @@ static void SetParameter()
    ReadPara_t ReadPara;
    LoadInputTestProb( LOAD_READPARA, &ReadPara, NULL );
    ReadPara.Read( "Input__TestProb" );
+
+   if ( Chimera_PNSCool )
+   {
+      if ( !std::isfinite(Chimera_PNSCoolTime) || Chimera_PNSCoolTime <= 0.0 )
+         Aux_Error( ERROR_INFO, "Chimera_PNSCoolTime must be finite and positive !!\n" );
+
+      if ( OPT__INIT != INIT_BY_FUNCTION )
+         Aux_Error( ERROR_INFO, "ChimeraImport PNS cooling requires a fresh import until cooling state is restored on restart !!\n" );
+
+#     ifdef GRAVITY
+      if ( OPT__EXT_ACC != EXT_ACC_FUNC )
+         Aux_Error( ERROR_INFO, "ChimeraImport PNS cooling requires OPT__EXT_ACC=1 !!\n" );
+#     else
+      Aux_Error( ERROR_INFO, "ChimeraImport PNS cooling requires GRAVITY !!\n" );
+#     endif
+   }
 
 #  if ( EOS != EOS_USER && !( defined EOS_HELMHOLTZ && EOS == EOS_HELMHOLTZ ) )
    if ( Chimera_EnergyMode == CHIM_ENERGY_TEMP )
@@ -339,38 +357,41 @@ static void AddNewField()
    Chimera_SumYIdx = AddField( "SumY", FIXUP_FLUX_YES, FIXUP_REST_YES,
                               FLOOR_YES, NORMALIZE_NO, INTERP_FRAC_YES );
 #  endif
-   Idx_Cutout = AddField( "Cutout", FIXUP_FLUX_NO, FIXUP_REST_NO,
+   Idx_Cutout = AddField( "Cutout", FIXUP_FLUX_NO, FIXUP_REST_YES,
                                   FLOOR_NO, NORMALIZE_NO, INTERP_FRAC_NO );
 }
 
 //-------------------------------------------------------------------------------------------------------
 // Function    :  Flag_CutoutBoundary
-// Description :  Refine a cell if its cutout sign differs from a face neighbour
-// Note        :  Cutout = +1 inside the core, -1 outside. Compare signs with zero.
-//                This only requests refinement; it does not apply a hydro boundary condition.
+// Description :  Keep mixed parents split and flag cells next to the cutout edge
+// Note        :  Cutout = +1 inside, -1 outside.
 //-------------------------------------------------------------------------------------------------------
 static bool Flag_CutoutBoundary( const int i, const int j, const int k, const int lv, const int PID,
                                  const double *Threshold )
 {
-   // Threshold[0] is the user-refinement on/off setting, not the cutout value.
+   const auto *GeometryPatch = amr->patch[0][lv][PID]; // Buffer 0 holds the patch links.
+   const int FluidBuffer = amr->FluSg[lv];             // Current fluid buffer.
+   const auto &Mask = amr->patch[FluidBuffer][lv][PID]->fluid[Idx_Cutout];
+   const real Cutout = Mask[k][j][i];                  // Label of the cell being checked.
+   const real First = Mask[0][0][0];                   // Reference label for this patch.
+
+   // Keep the children if the parent has mixed labels.
+   if ( GeometryPatch->son != -1 &&
+        ( Cutout != First || (First != 1.0 && First != -1.0) ) )
+   {
+      return true;
+   }
+
+   // The flag table controls extra refinement around the edge.
    if ( Threshold[0] <= 0.0 )
    {
       return false;
    }
 
-   // amr->FluSg[lv] selects the current fluid-data buffer (0 or 1) at level lv.
-   const int FluidBuffer = amr->FluSg[lv];
-   // amr->patch[buffer][level][patch ID] gives the patch holding this cell's data.
-   const auto *FluidPatch = amr->patch[FluidBuffer][lv][PID];
-   const real Cutout = FluidPatch->fluid[Idx_Cutout][k][j][i];
-
-   // Geometry links are read from patch buffer 0; they do not depend on fluid time.
-   const auto *GeometryPatch = amr->patch[0][lv][PID];
    const int Cell[3] = {i, j, k};
    const char Direction[3] = {'x', 'y', 'z'};
 
-   // PS1 is the number of cells along one patch edge; local indices are 0..PS1-1.
-   // GAMER face order: -x, +x, -y, +y, -z, +z.
+   // Check the faces in order: -x, +x, -y, +y, -z, +z.
    for ( int Face=0; Face<6; Face++ )
    {
       const int Axis = Face/2; // 0=x, 1=y, 2=z.
@@ -387,14 +408,12 @@ static bool Flag_CutoutBoundary( const int i, const int j, const int k, const in
          NeighborCell[Axis] += 1; // Positive face.
       }
 
-      // A. If the neighbour cell is still inside this patch, keep its level and PID.
-      // B. Otherwise, use the patch's sibling across this face.
+      // Cross into the next patch if the index leaves 0..PS1-1.
       if ( NeighborCell[Axis] < 0 || NeighborCell[Axis] >= PS1 )
       {
-         // sibling[Face] is a same-level neighbour patch ID, or a negative sentinel.
          NeighborPID = GeometryPatch->sibling[Face];
 
-         // Wrap the cell index onto the touching face of the neighbour patch.
+         // Start at the touching face of the neighbour.
          if ( NeighborCell[Axis] < 0 )
          {
             NeighborCell[Axis] = PS1-1;
@@ -404,20 +423,16 @@ static bool Flag_CutoutBoundary( const int i, const int j, const int k, const in
             NeighborCell[Axis] = 0;
          }
 
-         // C. sibling=-1 means no same-level patch. Try the coarse neighbour.
-         // father is this fine patch's parent ID on level lv-1.
+         // With no same-level neighbour, try the parent's neighbour.
          if ( NeighborPID == -1 && lv > 0 && GeometryPatch->father >= 0 )
          {
             NeighborLevel = lv-1;
             const int ParentPID = GeometryPatch->father;
-            // The parent's sibling across this face covers the coarse neighbour.
             const auto *ParentPatch = amr->patch[0][NeighborLevel][ParentPID];
             NeighborPID = ParentPatch->sibling[Face];
 
-            // PID%8 identifies which of the parent's eight children this patch is.
-            // TABLE_02 returns its fine-cell offset (0 or PS1) along x/y/z.
-            // Divide by 2 to convert each tangential fine index to a coarse index.
-            const int LocalID = PID%8;
+            const int LocalID = PID%8; // Which of the eight children this is.
+            // Convert the two indices along the face to coarse cell indices.
             for ( int d=0; d<3; d++ )
             {
                if ( d != Axis )
@@ -428,21 +443,20 @@ static bool Flag_CutoutBoundary( const int i, const int j, const int k, const in
             }
          } // coarse neighbour
 
-         // No usable patch here (for example, beyond a physical domain boundary).
+         // Skip faces with no usable neighbour.
          if ( NeighborPID < 0 )
          {
             continue;
          }
       } // neighbour lies outside the current patch
 
-      // The neighbour level may use a different current fluid buffer from this level.
+      // Read the neighbour's label from its current buffer.
       const int NeighborBuffer = amr->FluSg[NeighborLevel];
-      // Read the neighbour's data using its own buffer, level, patch ID and cell indices.
       const auto *NeighborPatch = amr->patch[NeighborBuffer][NeighborLevel][NeighborPID];
       const real NeighborCutout = NeighborPatch->fluid[Idx_Cutout]
          [NeighborCell[2]][NeighborCell[1]][NeighborCell[0]];
 
-      // Opposite signs mean this face separates cutout material from evolved fluid.
+      // Opposite labels mark the cutout edge.
       if ( (Cutout > 0.0 && NeighborCutout < 0.0) ||
            (Cutout < 0.0 && NeighborCutout > 0.0) )
       {
@@ -557,7 +571,7 @@ static void SetGridIC( real fluid[], const double x, const double y, const doubl
    bool InCore, InCSM;
    const std::vector<double> State = MapInitialState( x, y, z, lv,
       Chimera_CoreRadius, Chimera_CoreDensity, Chimera_CorePressure, Chimera_ArgonSlot,
-      Chimera_JoinStart, Chimera_JoinEnd, Chimera_ExtendInner, Chimera_WindExterior, InCore, InCSM );
+      Chimera_JoinStart, Chimera_JoinEnd, Chimera_ExtendInner, Chimera_CSMExterior, InCore, InCSM );
 
    // 2. Assign code-unit density, momentum, composition and the cutout flag.
    SetConservedFields( State, InCore, fluid );
@@ -629,6 +643,12 @@ static void End_ChimeraImport()
    Chimera_SpeciesIdx.clear();
 }
 
+// Write the mass history through GAMER's user recorder.
+static void Record_ChimeraImport()
+{
+   Record_ChimeraImport_CutoutMass( Chimera_CutoutMass, Chimera_PNSCooledMass );
+}
+
 // write source time, bounce time and excised cutout mass into hdf5 metadata
 static void Output_HDF5_UserPara( HDF5_Output_t *HDF5_UserPara )
 {
@@ -687,7 +707,7 @@ static void Init_CutoutMass()
                   bool InCore, InCSM;
                   const std::vector<double> OriginalState = MapInitialState( x, y, z, Level,
                   0.0, 0.0, 0.0, 0, Chimera_JoinStart, Chimera_JoinEnd,
-                  Chimera_ExtendInner, Chimera_WindExterior, InCore, InCSM );
+                  Chimera_ExtendInner, Chimera_CSMExterior, InCore, InCSM );
 
                   const double DensityCGS = OriginalState[CHIM_DENS];  // original density in g/cm^3
 
@@ -707,12 +727,23 @@ static void Init_CutoutMass()
    MPI_Allreduce( &LocalCutoutMass, &Chimera_CutoutMass,
                   1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD );  // sum all ranks; return the global mass to every rank
 
+   if ( Chimera_PNSCool && ( !std::isfinite(Chimera_CutoutMass) || Chimera_CutoutMass <= 0.0 ) )
+      Aux_Error( ERROR_INFO, "ChimeraImport PNS cooling requires a finite positive initial cutout mass !!\n" );
+
+   Chimera_PNSCooledMass      = 0.0;
+   Chimera_PNSMassAtStepStart = Chimera_CutoutMass;
+
    if ( MPI_Rank == 0 )  // print once, from rank zero
    {
       Aux_Message( stdout, "   Initial cutout mass = %13.7e g\n",
                    Chimera_CutoutMass*UNIT_M );
    }  // convert code mass to grams
+	 if ( OPT__RESET_FLUID )
+   {
+      PrepareChimeraCutoutReset( Chimera_CoreRadius,Chimera_CoreDensity,Chimera_CorePressure,Chimera_CutoutMass );
+   }
 }
+
 
 #ifdef GRAVITY  // these gravity variables exist only when gamer is compiled with gravity
 
@@ -725,12 +756,36 @@ static void UpdateCutoutGravityParameters( const double Time, const int Level )
    ExtAcc_AuxArray[0] = amr->BoxCenter[0];  // store source x coordinate; boxcenter[0] means box-center x
    ExtAcc_AuxArray[1] = amr->BoxCenter[1];  // store source y coordinate; boxcenter[1] means box-center y
    ExtAcc_AuxArray[2] = amr->BoxCenter[2];  // store source z coordinate; boxcenter[2] means box-center z
-   ExtAcc_AuxArray[3] = NEWTON_G*Chimera_CutoutMass;  // store g times the current central mass, in code units
+   ExtAcc_AuxArray[3] = NEWTON_G*(Chimera_CutoutMass-Chimera_PNSCooledMass);
    ExtAcc_AuxArray[4] = 0.0;  // [4]: softening length; zero selects an unsoftened point mass
 
 #  ifdef GPU
    CUAPI_SetConstMemory_ExtAccPot();  // copy updated gravity parameters from cpu to gpu
 #  endif
+}
+
+static void ApplyPNSCooling( const int lv, const double TimeNew, const double /*TimeOld*/, const double dt )
+{
+   if ( lv != 0 ) return;  // Apply once after the fine levels finish.
+
+   const double SolarMass = Const_Msun/UNIT_M;
+   const double MassInMsun = Chimera_PNSMassAtStepStart/SolarMass;
+   const double CoolingScale = 0.084*MassInMsun*MassInMsun*SolarMass;
+   const double ElapsedTime = (TimeNew-INIT_T)*UNIT_T;
+   const double StepTime = dt*UNIT_T;
+
+   // Evaluate the Flash-X rate at the end of the step using the pre-accretion mass.
+   const double WeightedStepTime = StepTime*std::exp( -ElapsedTime/Chimera_PNSCoolTime );
+   const double CooledThisStep = CoolingScale*(WeightedStepTime/Chimera_PNSCoolTime);
+
+   Chimera_PNSCooledMass += CooledThisStep;
+   Chimera_PNSMassAtStepStart = Chimera_CutoutMass-Chimera_PNSCooledMass;
+
+   if ( !std::isfinite(Chimera_PNSMassAtStepStart) || Chimera_PNSMassAtStepStart <= 0.0 )
+      Aux_Error( ERROR_INFO, "Invalid gravitating PNS mass after cooling: %g code mass units !!\n",
+                 Chimera_PNSMassAtStepStart );
+
+   UpdateCutoutGravityParameters( TimeNew, lv );
 }
 
 // declare existing gamer functions so this file can call them.
@@ -772,7 +827,9 @@ void Init_TestProb_Hydro_ChimeraImport()
    Init_Field_User_Ptr            = AddNewField;
    Init_Function_User_Ptr         = SetGridIC;
    Init_User_Ptr                  = Init_CutoutMass; // mass in the cutout
+	 Flu_ResetByUser_API_Ptr        = ResetCutout;     // evolution reset
    Flag_User_Ptr                  = Flag_CutoutBoundary;
+   Aux_Record_User_Ptr            = Record_ChimeraImport;
    Init_User_AfterPoisson_Ptr     = Init_User_AfterPoisson;
    End_User_Ptr                   = End_ChimeraImport;
    Output_HDF5_InputTest_Ptr       = LoadInputTestProb;
@@ -780,6 +837,8 @@ void Init_TestProb_Hydro_ChimeraImport()
 #  ifdef GRAVITY
    Init_ExtAcc_Ptr = InitializeCutoutAcceleration;  // select the point-mass functions during gravity initialization
    Poi_UserWorkBeforePoisson_Ptr = UpdateCutoutGravityParameters;  // supply the center and latest gm before each gravity calculation
+   if ( Chimera_PNSCool )
+      Mis_UserWorkBeforeNextSubstep_Ptr = ApplyPNSCooling;
 #  endif
 
 #  endif

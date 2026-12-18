@@ -70,4 +70,13 @@ size_t Chimera_GetSourceReadCount();
 void Chimera_ConfigureFlashXMapping( double &JoinStart_cm, double &JoinEnd_cm );
 void Chimera_PrepareFlashXBridge();
 
+// reset cutout region during evolution
+void ResetCutout( int lv, int FluSg, int MagSg, double TimeNew, double dt );
+
+void PrepareChimeraCutoutReset( double RadiusCm, double DensityCGS,
+                              double PressureCGS, double &CutoutMass );
+
+// write the mass history from the ChimeraImport user recorder
+void Record_ChimeraImport_CutoutMass( double CutoutMass, double CooledMass );
+
 #endif // chimera_state_h
