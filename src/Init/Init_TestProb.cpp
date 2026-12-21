@@ -36,6 +36,7 @@ void Init_TestProb_Hydro_GrackleTest();
 void Init_TestProb_Hydro_ParFlag();
 void Init_TestProb_Hydro_ChimeraImport();
 void Init_TestProb_Hydro_StarFormationThreshold();
+void Init_TestProb_Hydro_CCSN();
 
 void Init_TestProb_ELBDM_ExtPot();
 void Init_TestProb_ELBDM_JeansInstabilityComoving();
@@ -109,6 +110,7 @@ void Init_TestProb()
       case TESTPROB_HYDRO_PARTICLE_FLAG :                Init_TestProb_Hydro_ParFlag();                     break;
       case TESTPROB_HYDRO_CHIMERA_IMPORT :               Init_TestProb_Hydro_ChimeraImport();               break;
       case TESTPROB_HYDRO_STAR_FORMATION_THRESHOLD :     Init_TestProb_Hydro_StarFormationThreshold();      break;
+      case TESTPROB_HYDRO_CCSN :                         Init_TestProb_Hydro_CCSN();                        break;
 
       case TESTPROB_ELBDM_EXTPOT :                       Init_TestProb_ELBDM_ExtPot();                      break;
       case TESTPROB_ELBDM_JEANS_INSTABILITY_COMOVING :   Init_TestProb_ELBDM_JeansInstabilityComoving();    break;
